@@ -10,7 +10,6 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten
 from mlx_lm import load
 
 BASE_HF_SOURCE = "unsloth/Meta-Llama-3.1-8B-Instruct"
@@ -32,22 +31,28 @@ def write_weekly_lora_yaml(
 ) -> dict:
     rng = random.Random(seed)
     rank = rng.choice([16, 24])
-    scale = 2.0
-    lr = round(rng.uniform(1.2e-5, 1.8e-5), 7)
-    iters = rng.randint(650, 750)
+    scale = 1.0
+    lr = round(rng.uniform(6.5e-6, 9.5e-6), 7)
+    iters = rng.randint(380, 440)
+    warmup = max(20, int(iters * 0.10))
 
     config_text = f"""model: "{BASE_MLX_DIR}"
 train: true
 data: "{data_dir}"
 seed: {seed}
-lora_layers: 32
+num_layers: -1
 batch_size: 2
 iters: {iters}
 val_batches: 25
 learning_rate: {lr}
-steps_per_report: 50
-steps_per_eval: 150
-save_every: 250
+lr_schedule:
+  name: cosine_decay
+  warmup: {warmup}
+  warmup_init: 1.0e-7
+  arguments: [{lr}, {iters}, 1.0e-7]
+steps_per_report: 25
+steps_per_eval: 100
+save_every: 200
 adapter_path: "{adapter_dir}"
 max_seq_length: 1024
 grad_checkpoint: true
@@ -65,7 +70,13 @@ lora_parameters:
   dropout: 0.05
 """
     yaml_path.write_text(config_text, encoding="utf-8")
-    return {"rank": rank, "scale": scale, "learning_rate": lr, "iters": iters}
+    return {
+        "rank": rank,
+        "scale": scale,
+        "learning_rate": lr,
+        "iters": iters,
+        "warmup": warmup,
+    }
 
 
 def measure_inter_model_drift(model_a_path: str, model_b_path: str) -> float:

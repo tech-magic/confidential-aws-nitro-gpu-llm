@@ -2,11 +2,16 @@ model: "./models/llama3-8b-awq-mlx-4bit"
 train: true
 data: "./data"
 seed: 42
-lora_layers: 32
+num_layers: -1
 batch_size: 2
-iters: 700
+iters: 400
 val_batches: 25
-learning_rate: 1.5e-5
+learning_rate: 8.0e-6
+lr_schedule:
+  name: cosine_decay
+  warmup: 40
+  warmup_init: 1.0e-7
+  arguments: [8.0e-6, 400, 1.0e-7]
 steps_per_report: 25
 steps_per_eval: 100
 save_every: 100
@@ -23,5 +28,5 @@ lora_parameters:
     - "mlp.up_proj"
     - "mlp.down_proj"
   rank: 16
-  scale: 2.0
+  scale: 1.0
   dropout: 0.05

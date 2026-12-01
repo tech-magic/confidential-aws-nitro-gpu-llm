@@ -89,7 +89,7 @@ def check_general_item(item: Dict, response: str) -> bool:
             return json.loads(resp) == {"status": "ok", "count": 3}
         except json.JSONDecodeError:
             return False
-    match = re.search(r"FINAL:\s*([0-9.]+)", resp, re.IGNORECASE)
+    match = re.search(r"FINAL:\s*([0-9]+(?:\.[0-9]+)?)", resp, re.IGNORECASE)
     return match is not None and match.group(1) == item["expected"]
 
 
