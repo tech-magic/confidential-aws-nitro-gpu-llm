@@ -67,7 +67,7 @@ CHUNK_SIZE = 16 * 1024 * 1024
 # ==============================================================================
 # FUNCTION 1: ENSURING THE MASTER PADLOCK & KEY EXIST (RSA KEYPAIR)
 # ==============================================================================
-def ensure_keypair(priv_path="../certs/broker_priv.pem", pub_path="../certs/broker_pub.pem"):
+def ensure_keypair(priv_path="./certs/broker_priv.pem", pub_path="./certs/broker_pub.pem"):
     """
     Looks for an existing RSA Public Key (the open padlock). If found, loads and
     returns it. If not, generates a fresh 4096-bit RSA Private/Public keypair,

@@ -44,7 +44,7 @@ ENV/
 
 # Exception: Keep the public AWS Nitro Enclave Root CA certificate because 
 # it is a public trust anchor needed by your code to verify AWS hardware.
-!local/certs/AWS_NitroEnclaves_Root-G1.pem
+!local/obfuscated_llm/certs/AWS_NitroEnclaves_Root-G1.pem
 
 # ==============================================================================
 # 4. TERRAFORM INFRASTRUCTURE STATE & CACHE
@@ -76,8 +76,8 @@ terraform.rc
 *.bin
 *.enc
 *.eif
-local/build_artifacts/*
-!local/build_artifacts/.gitkeep
+local/obfuscated_llm/build_artifacts/*
+!local/obfuscated_llm/build_artifacts/.gitkeep
 
 # ==============================================================================
 # 6. LORA ADAPTERS, EVALUATION REPORTS & LOCAL DATASETS
