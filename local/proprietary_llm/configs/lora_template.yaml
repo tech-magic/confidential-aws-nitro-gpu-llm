@@ -1,0 +1,27 @@
+model: "./models/llama3-8b-awq-mlx-4bit"
+train: true
+data: "./data"
+seed: 42
+lora_layers: 32
+batch_size: 2
+iters: 700
+val_batches: 25
+learning_rate: 1.5e-5
+steps_per_report: 25
+steps_per_eval: 100
+save_every: 100
+adapter_path: "./adapters"
+max_seq_length: 1024
+grad_checkpoint: true
+lora_parameters:
+  keys:
+    - "self_attn.q_proj"
+    - "self_attn.k_proj"
+    - "self_attn.v_proj"
+    - "self_attn.o_proj"
+    - "mlp.gate_proj"
+    - "mlp.up_proj"
+    - "mlp.down_proj"
+  rank: 16
+  scale: 2.0
+  dropout: 0.05

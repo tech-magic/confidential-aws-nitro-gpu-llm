@@ -1,0 +1,236 @@
+---
+# ==============================================================================
+# PLAYBOOK OVERVIEW
+# ==============================================================================
+# This script automatically sets up an Amazon Web Services (AWS) cloud server
+# equipped with a Graphics Processing Unit (GPU) so it can run an "AWS Nitro
+# Enclave."
+#
+# What is a Nitro Enclave?
+# Think of it as an isolated, digital "vault" carved out of the main server's
+# memory and processor. Sensitive data and code can run inside this vault
+# completely separated from the rest of the server—even administrators on the
+# main server cannot peek inside while it is running.
+# ==============================================================================
+
+- name: Configure AWS Nitro Enclave on AL2023 GPU Instance
+  # Target the group of servers labeled "enclave_gpu" in your inventory file.
+  hosts: enclave_gpu
+
+  # Run commands with administrator ("root") privileges by default, since
+  # installing system software and configuring hardware isolation requires it.
+  become: true
+
+  # Reusable shortcuts (variables) used throughout this script to avoid typing
+  # out long folder paths repeatedly.
+  vars:
+    # Looks two folders up from where this script lives to find your project root.
+    repo_root: "{{ playbook_dir }}/../.."
+    # The default personal folder for the standard user on Amazon Linux servers.
+    remote_home: "/home/ec2-user"
+
+  # ============================================================================
+  # TASKS: Step-by-step actions executed from top to bottom
+  # ============================================================================
+  tasks:
+
+    # --------------------------------------------------------------------------
+    # STEP 1: Install Core Software
+    # Uses Amazon Linux's built-in software installer ("dnf") to download and
+    # install the tools needed to build containers, run Python, and manage the
+    # secure enclave vault.
+    # --------------------------------------------------------------------------
+    - name: Install Nitro Enclaves CLI, Docker, and Python 3.11
+      ansible.builtin.dnf:
+        name:
+          - aws-nitro-enclaves-cli        # Command-line tools to start/stop enclaves
+          - aws-nitro-enclaves-cli-devel  # Developer tools needed to build enclave images
+          - docker                        # Software used to package apps into containers
+          - python3.11                    # The Python programming language runtime
+          - python3.11-pip                # Python's tool for installing code libraries
+        state: present                    # Ensures these programs are installed
+
+    # --------------------------------------------------------------------------
+    # STEP 2: Grant User Permissions
+    # By default, only the "root" administrator can use Docker or Nitro Enclaves.
+    # Here, we add the standard user ("ec2-user") to the "ne" (Nitro Enclave)
+    # and "docker" permission groups so they can run tasks safely without full
+    # administrator access.
+    # --------------------------------------------------------------------------
+    - name: Add ec2-user to ne and docker groups
+      ansible.builtin.user:
+        name: ec2-user
+        groups:
+          - ne
+          - docker
+        append: true # Adds these groups without removing existing permissions
+
+    # --------------------------------------------------------------------------
+    # STEP 3: Reserve Hardware for the Secure Vault
+    # Because the enclave is completely isolated, we must permanently carve out
+    # a dedicated slice of the server's hardware for it before it starts.
+    # Here, we reserve 3.5 GB (3584 MiB) of RAM and 2 CPU cores.
+    # --------------------------------------------------------------------------
+    - name: Configure Nitro Enclaves allocator (3584 MiB RAM, 2 vCPUs)
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/allocator.yaml
+        owner: root
+        group: root
+        mode: "0644" # Standard file permissions: admin can edit, others can read
+        content: |
+          ---
+          memory_mib: 3584
+          cpu_count: 2
+      # If this file changes, trigger the "Restart Nitro Enclaves Allocator"
+      # task at the bottom of this script so the new hardware limits take effect.
+      notify: Restart Nitro Enclaves Allocator
+
+    # --------------------------------------------------------------------------
+    # STEP 4: Open a Controlled Communication Channel
+    # Enclaves have zero internet or network access by design. To let the enclave
+    # talk to the main host server safely, AWS uses a special local channel
+    # called "vsock." This rule acts like a bouncer, allowing traffic only to
+    # local port 8000 on the host machine (127.0.0.1).
+    # --------------------------------------------------------------------------
+    - name: Configure vsock-proxy allowlist for localhost:8000
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/vsock-proxy.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          allowlist:
+            - { address: 127.0.0.1, port: 8000 }
+
+    # --------------------------------------------------------------------------
+    # STEP 5: Turn On Background Services
+    # Ensures both Docker and the Nitro Enclave memory allocator are running right
+    # now and will automatically start back up if the server ever reboots.
+    # --------------------------------------------------------------------------
+    - name: Enable and start Docker service
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Enable and start Nitro Enclaves Allocator service
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        enabled: true
+        state: started
+
+    # --------------------------------------------------------------------------
+    # STEP 6: Apply Changes Before Building
+    # 1. "flush_handlers" forces any pending service restarts (from Step 3) to
+    #    happen immediately rather than waiting until the end of the script.
+    # 2. "reset_connection" logs out and back into the server so Linux recognizes
+    #    the new Docker and Nitro Enclave permissions granted in Step 2.
+    # --------------------------------------------------------------------------
+    - name: Flush handlers before running user-level build tasks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Reset SSH connection to apply ne and docker group memberships
+      ansible.builtin.meta: reset_connection
+
+    # --------------------------------------------------------------------------
+    # STEP 7: Prepare Folders and Upload Project Files
+    # Creates destination folders on the cloud server and copies over your local
+    # AI model files, encrypted secrets, and application source code.
+    # --------------------------------------------------------------------------
+    - name: Create artifacts/config directory structure
+      ansible.builtin.file:
+        path: "{{ remote_home }}/artifacts/config"
+        state: directory
+        owner: ec2-user
+        group: ec2-user
+        mode: "0755" # Owner has full control; others can view and open the folder
+
+    # Upload the three core model and encryption files one by one using a loop:
+    # - gpu_rotated_layers.safetensors: AI model weights stored safely for the GPU
+    # - sealed_bundle.enc: An encrypted package meant to be opened inside the vault
+    # - wrapped_dek.bin: The encrypted decryption key used to unlock the bundle
+    - name: Upload GPU layers and sealed enclave bundle artifacts
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/local/build_artifacts/{{ item }}"
+        dest: "{{ remote_home }}/artifacts/{{ item }}"
+        owner: ec2-user
+        group: ec2-user
+        mode: "0644"
+      loop:
+        - gpu_rotated_layers.safetensors
+        - sealed_bundle.enc
+        - wrapped_dek.bin
+
+    # Upload the configuration settings file used by the model inside the enclave.
+    - name: Upload enclave model config.json
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/local/build_artifacts/enclave_secrets/config.json"
+        dest: "{{ remote_home }}/artifacts/config/config.json"
+        owner: ec2-user
+        group: ec2-user
+        mode: "0644"
+
+    # Copy the entire "shared" and "aws" code folders to the server while
+    # keeping their original file permissions (like executable scripts) intact.
+    - name: Upload shared and aws directories
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/{{ item }}"
+        dest: "{{ remote_home }}/"
+        owner: ec2-user
+        group: ec2-user
+        mode: preserve
+      loop:
+        - shared
+        - aws
+
+    # --------------------------------------------------------------------------
+    # STEP 8: Set Up an Isolated Python Environment
+    # Switches away from "root" administrator mode (become: false) to act as the
+    # regular "ec2-user". Creates a self-contained Python folder ("venv") and
+    # installs all the GPU-related Python libraries listed in requirements-gpu.txt.
+    # --------------------------------------------------------------------------
+    - name: Create Python 3.11 virtual environment and install GPU requirements
+      become: false
+      ansible.builtin.pip:
+        requirements: "{{ remote_home }}/aws/parent_host/requirements-gpu.txt"
+        virtualenv: "{{ remote_home }}/venv"
+        virtualenv_command: "python3.11 -m venv"
+
+    # --------------------------------------------------------------------------
+    # STEP 9: Package the Enclave Image (.eif)
+    # Runs your custom build script (build_eif.sh) to bundle your enclave code
+    # into a single, tamper-proof Enclave Image File (.eif) and saves the
+    # screen output so we can inspect it in the final step.
+    # --------------------------------------------------------------------------
+    - name: Build Nitro Enclave Image (.eif)
+      become: false
+      ansible.builtin.command:
+        cmd: "bash {{ remote_home }}/aws/enclave/build_eif.sh"
+        chdir: "{{ remote_home }}" # Run the script from the user's home folder
+      register: eif_build_output   # Save everything printed by the script
+      changed_when: true           # Always mark this step as having made a change
+
+    # --------------------------------------------------------------------------
+    # STEP 10: Display the Enclave's Cryptographic Fingerprint (PCR0)
+    # When an Enclave Image is built, AWS calculates a unique digital fingerprint
+    # called "PCR0" (a 96-character code). If even a single character of your
+    # code changes, this fingerprint changes. Cloud security rules (like AWS KMS)
+    # use this code to verify they are talking to your exact, unaltered enclave
+    # before handing over encryption keys.
+    # --------------------------------------------------------------------------
+    - name: Extract and display PCR0 measurement from build output
+      ansible.builtin.debug:
+        msg:
+          - "{{ eif_build_output.stdout_lines }}"
+          - "PCR0 Measurement: {{ (eif_build_output.stdout | regex_search('\"PCR0\":\\s*\"([0-9a-fA-F]{96})\"', '\\1')) | first | default('Check stdout above for PCR0') }}"
+
+  # ============================================================================
+  # HANDLERS: Special tasks that only run when notified by an earlier step
+  # ============================================================================
+  handlers:
+    # Restarts the memory/CPU allocator service if its configuration file was
+    # updated in Step 3.
+    - name: Restart Nitro Enclaves Allocator
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        state: restarted
