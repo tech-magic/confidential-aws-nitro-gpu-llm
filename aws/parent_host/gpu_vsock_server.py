@@ -1,3 +1,5 @@
+import json
+import os
 import socket
 import struct
 import uuid
@@ -21,58 +23,130 @@ def recv_exact(conn: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def load_gpu_backbone(config_dir: str, weights_path: str):
-    config = AutoConfig.from_pretrained(config_dir)
+def load_rotated_state_dict(artifacts_dir: str, device: str) -> dict[str, torch.Tensor]:
+    """Supports both sharded (.index.json) and single-file gpu_rotated_layers.safetensors."""
+    index_path = os.path.join(artifacts_dir, "gpu_rotated_layers.safetensors.index.json")
+    single_path = os.path.join(artifacts_dir, "gpu_rotated_layers.safetensors")
+
+    if os.path.exists(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            index_data = json.load(f)
+        shard_files = sorted(set(index_data["weight_map"].values()))
+        state_dict: dict[str, torch.Tensor] = {}
+        for shard_name in shard_files:
+            shard_path = os.path.join(artifacts_dir, shard_name)
+            print(f"[GPU-HOST] Loading shard {shard_name} onto {device}...")
+            state_dict.update(load_file(shard_path, device=device))
+        return state_dict
+
+    if os.path.exists(single_path):
+        print(f"[GPU-HOST] Loading single file {single_path} onto {device}...")
+        return load_file(single_path, device=device)
+
+    raise FileNotFoundError(
+        f"Neither {index_path} nor {single_path} found in {artifacts_dir}"
+    )
+
+
+def load_gpu_backbone(config_dir: str, artifacts_dir: str):
+    config = AutoConfig.from_pretrained(config_dir, local_files_only=True)
     if hasattr(config, "quantization_config"):
         delattr(config, "quantization_config")
 
     with torch.device("meta"):
-        full_model = AutoModelForCausalLM.from_config(config, dtype=DTYPE)
+        full_model = AutoModelForCausalLM.from_config(config, torch_dtype=DTYPE)
     backbone = full_model.model
     del backbone.embed_tokens
     del full_model.lm_head
     backbone.to_empty(device=DEVICE)
 
-    state_dict = load_file(weights_path, device=DEVICE)
+    state_dict = load_rotated_state_dict(artifacts_dir, device=DEVICE)
     backbone.load_state_dict(state_dict, strict=True)
+    del state_dict
     backbone.eval()
     torch.cuda.empty_cache()
     return backbone
 
 
+CMD_QKV_PROJ = 0x10
+CMD_O_AND_MLP = 0x11
+CMD_FREE_SESSION = 0x02
+
+
+def rms_norm_unit_weight(x: torch.Tensor, eps: float) -> torch.Tensor:
+    x_fp32 = x.to(torch.float32)
+    return (x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(-1, keepdim=True) + eps)).to(DTYPE)
+
+
 @torch.no_grad()
 def handle_client(conn: socket.socket, backbone):
+    eps = backbone.config.rms_norm_eps
     try:
         while True:
             hdr = conn.recv(1)
             if not hdr:
                 break
             cmd = hdr[0]
-            sid = str(uuid.UUID(bytes=recv_exact(conn, 16)))
 
-            if cmd == 0x02:
-                KV_SESSIONS.pop(sid, None)
+            if cmd == CMD_FREE_SESSION:
                 torch.cuda.empty_cache()
                 conn.sendall(struct.pack("!I", 0))
                 continue
 
-            seq_len, hidden_dim = struct.unpack("!II", recv_exact(conn, 8))
-            payload = recv_exact(conn, seq_len * hidden_dim * 2)
-            enc_embeds = (
-                torch.frombuffer(bytearray(payload), dtype=DTYPE)
-                .reshape(1, seq_len, hidden_dim)
-                .to(DEVICE, non_blocking=True)
-            )
-            cache = KV_SESSIONS.setdefault(sid, DynamicCache())
-            out = backbone(inputs_embeds=enc_embeds, past_key_values=cache, use_cache=True)
-            last_hidden = out.last_hidden_state[:, -1, :].contiguous().cpu()
-            conn.sendall(struct.pack("!I", hidden_dim) + last_hidden.numpy().tobytes())
+            layer_idx, seq_len, hidden_dim = struct.unpack("!HII", recv_exact(conn, 10))
+            layer = backbone.layers[layer_idx]
+
+            if cmd == CMD_QKV_PROJ:
+                payload = recv_exact(conn, seq_len * hidden_dim * 2)
+                enc_normed = (
+                    torch.frombuffer(bytearray(payload), dtype=DTYPE)
+                    .reshape(1, seq_len, hidden_dim)
+                    .to(DEVICE, non_blocking=True)
+                )
+                q = layer.self_attn.q_proj(enc_normed).contiguous().cpu()
+                k = layer.self_attn.k_proj(enc_normed).contiguous().cpu()
+                v = layer.self_attn.v_proj(enc_normed).contiguous().cpu()
+                conn.sendall(
+                    struct.pack("!II", q.shape[-1], k.shape[-1])
+                    + q.numpy().tobytes()
+                    + k.numpy().tobytes()
+                    + v.numpy().tobytes()
+                )
+
+            elif cmd == CMD_O_AND_MLP:
+                byte_len = seq_len * hidden_dim * 2
+                attn_raw = recv_exact(conn, byte_len)
+                res_raw = recv_exact(conn, byte_len)
+
+                attn_out = (
+                    torch.frombuffer(bytearray(attn_raw), dtype=DTYPE)
+                    .reshape(1, seq_len, hidden_dim)
+                    .to(DEVICE, non_blocking=True)
+                )
+                enc_res = (
+                    torch.frombuffer(bytearray(res_raw), dtype=DTYPE)
+                    .reshape(1, seq_len, hidden_dim)
+                    .to(DEVICE, non_blocking=True)
+                )
+
+                # O-proj re-scrambles into T-space, then adds obfuscated residual
+                enc_h = enc_res + layer.self_attn.o_proj(attn_out)
+                # Post-attention RMSNorm (weight=1.0) + obfuscated MLP (T_inv in, T out)
+                normed_mlp_in = rms_norm_unit_weight(enc_h, eps)
+                enc_out = (enc_h + layer.mlp(normed_mlp_in)).contiguous().cpu()
+
+                conn.sendall(
+                    struct.pack("!I", hidden_dim) + enc_out.numpy().tobytes()
+                )
     finally:
         conn.close()
 
 
 def main():
-    backbone = load_gpu_backbone("/home/ec2-user/artifacts/config", "/home/ec2-user/artifacts/gpu_rotated_layers.safetensors")
+    backbone = load_gpu_backbone(
+        config_dir="/home/ec2-user/artifacts/config",
+        artifacts_dir="/home/ec2-user/artifacts",
+    )
     sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((socket.VMADDR_CID_ANY, VSOCK_PORT))

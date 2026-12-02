@@ -1,0 +1,81 @@
+---
+- name: Part 1 - Prepare EC2 Host & Configure Nitro Enclave Allocator (6144 MiB / 2 vCPUs)
+  hosts: enclave_gpu
+  become: true
+
+  vars:
+    remote_home: "/home/ec2-user"
+    enclave_memory_mib: 6144
+    enclave_cpu_count: 2
+
+  tasks:
+    - name: Install Nitro Enclaves CLI, Docker, socat, rsync, and Python 3.11
+      ansible.builtin.dnf:
+        name:
+          - aws-nitro-enclaves-cli
+          - aws-nitro-enclaves-cli-devel
+          - docker
+          - socat
+          - rsync
+          - python3.11
+          - python3.11-pip
+        state: present
+
+    - name: Add ec2-user to ne and docker groups
+      ansible.builtin.user:
+        name: ec2-user
+        groups:
+          - ne
+          - docker
+        append: true
+
+    - name: Configure Nitro Enclaves allocator (6144 MiB RAM, 2 vCPUs max on g4dn.xlarge)
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/allocator.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ---
+          memory_mib: {{ enclave_memory_mib }}
+          cpu_count: {{ enclave_cpu_count }}
+      notify: Restart Nitro Enclaves Allocator
+
+    - name: Configure vsock-proxy allowlist for localhost:8000
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/vsock-proxy.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          allowlist:
+            - { address: 127.0.0.1, port: 8000 }
+
+    - name: Enable and start Docker service
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Enable and start Nitro Enclaves Allocator service
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        enabled: true
+        state: started
+
+    - name: Flush handlers before creating user directories
+      ansible.builtin.meta: flush_handlers
+
+    - name: Create artifacts/config directory structure on parent host
+      ansible.builtin.file:
+        path: "{{ remote_home }}/artifacts/config"
+        state: directory
+        owner: ec2-user
+        group: ec2-user
+        mode: "0755"
+
+  handlers:
+    - name: Restart Nitro Enclaves Allocator
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        state: restarted

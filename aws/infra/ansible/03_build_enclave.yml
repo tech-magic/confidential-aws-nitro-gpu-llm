@@ -1,0 +1,51 @@
+---
+- name: Part 3 - Upload Code, Configure Enclave SSH Key, & Build .eif Image
+  hosts: enclave_gpu
+  become: false
+
+  vars:
+    repo_root: "{{ playbook_dir }}/../../.."
+    broker_pub_pem: "{{ playbook_dir }}/../../../certs/broker_pub.pem"
+    remote_home: "/home/ec2-user"
+
+  tasks:
+    - name: Upload shared and aws directories
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/{{ item }}"
+        dest: "{{ remote_home }}/"
+        mode: preserve
+      loop:
+        - shared
+        - aws
+
+    - name: Copy broker_pub.pem to remote enclave build context
+      ansible.builtin.copy:
+        src: "{{ broker_pub_pem }}"
+        dest: "{{ remote_home }}/aws/enclave/broker_pub.pem"
+        mode: "0644"
+
+    - name: Convert RSA PEM public key to OpenSSH authorized_keys format for Enclave login
+      ansible.builtin.shell: |
+        ssh-keygen -i -m PKCS8 -f {{ remote_home }}/aws/enclave/broker_pub.pem > {{ remote_home }}/aws/enclave/enclave_authorized_keys
+        chmod 0600 {{ remote_home }}/aws/enclave/enclave_authorized_keys
+      args:
+        executable: /bin/bash
+
+    - name: Create Python 3.11 virtual environment and install GPU requirements
+      ansible.builtin.pip:
+        requirements: "{{ remote_home }}/aws/parent_host/requirements-gpu.txt"
+        virtualenv: "{{ remote_home }}/venv"
+        virtualenv_command: "python3.11 -m venv"
+
+    - name: Build Nitro Enclave Image (.eif)
+      ansible.builtin.command:
+        cmd: "bash {{ remote_home }}/aws/enclave/build_eif.sh"
+        chdir: "{{ remote_home }}"
+      register: eif_build_output
+      changed_when: true
+
+    - name: Extract and display PCR0 measurement from build output
+      ansible.builtin.debug:
+        msg:
+          - "{{ eif_build_output.stdout_lines }}"
+          - "PCR0 Measurement: {{ (eif_build_output.stdout | regex_search('\"PCR0\":\\s*\"([0-9a-fA-F]{96})\"', '\\1')) | first | default('Check stdout above for PCR0') }}"

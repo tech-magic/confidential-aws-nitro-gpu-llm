@@ -1,11 +1,28 @@
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023
 
-RUN dnf install -y python3.11 python3.11-pip && \
+RUN dnf install -y python3.11 python3.11-pip openssh-server socat && \
+    dnf clean all && \
+    ssh-keygen -A && \
+    mkdir -p /root/.ssh /run/sshd && \
+    chmod 700 /root/.ssh && \
     python3.11 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 && \
-    python3.11 -m pip install --no-cache-dir transformers==4.46.3 safetensors==0.4.5 cryptography==43.0.3 pyhpke==0.6.1 cbor2==5.6.5 fastapi==0.115.5 uvicorn==0.32.1
+    python3.11 -m pip install --no-cache-dir \
+      transformers==4.46.3 \
+      safetensors==0.4.5 \
+      cryptography==43.0.3 \
+      pyhpke==0.6.1 \
+      cbor2==5.6.5 \
+      fastapi==0.115.5 \
+      uvicorn==0.32.1 \
+      httpx==0.27.2
 
 WORKDIR /app
 COPY shared/hpke_wire.py /app/hpke_wire.py
 COPY aws/enclave/*.py /app/
+COPY aws/enclave/enclave_authorized_keys /root/.ssh/authorized_keys
+RUN chmod 600 /root/.ssh/authorized_keys
 
-CMD ["python3.11", "/app/enclave_worker.py"]
+RUN printf '#!/bin/bash\nset -e\n/usr/sbin/sshd\nsocat VSOCK-LISTEN:22,reuseaddr,fork TCP:127.0.0.1:22 &\nexec python3.11 /app/enclave_worker.py\n' > /app/entrypoint.sh && \
+    chmod +x /app/entrypoint.sh
+
+CMD ["/app/entrypoint.sh"]

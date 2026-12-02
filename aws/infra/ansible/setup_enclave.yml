@@ -1,0 +1,163 @@
+---
+- name: Configure AWS Nitro Enclave (6144 MiB / 2 vCPUs) & Enclave SSH Access
+  hosts: enclave_gpu
+  become: true
+
+  vars:
+    repo_root: "{{ playbook_dir }}/../../.."
+    artifacts_src: "{{ playbook_dir }}/../../../local/obfuscated_llm/build_artifacts"
+    broker_pub_pem: "{{ playbook_dir }}/../../../certs/broker_pub.pem"
+    remote_home: "/home/ec2-user"
+    enclave_memory_mib: 6144
+    enclave_cpu_count: 2
+
+  tasks:
+    - name: Install Nitro Enclaves CLI, Docker, socat, and Python 3.11
+      ansible.builtin.dnf:
+        name:
+          - aws-nitro-enclaves-cli
+          - aws-nitro-enclaves-cli-devel
+          - docker
+          - socat
+          - python3.11
+          - python3.11-pip
+        state: present
+
+    - name: Add ec2-user to ne and docker groups
+      ansible.builtin.user:
+        name: ec2-user
+        groups:
+          - ne
+          - docker
+        append: true
+
+    - name: Configure Nitro Enclaves allocator (6144 MiB RAM, 2 vCPUs max on g4dn.xlarge)
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/allocator.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ---
+          memory_mib: {{ enclave_memory_mib }}
+          cpu_count: {{ enclave_cpu_count }}
+      notify: Restart Nitro Enclaves Allocator
+
+    - name: Configure vsock-proxy allowlist for localhost:8000
+      ansible.builtin.copy:
+        dest: /etc/nitro_enclaves/vsock-proxy.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          allowlist:
+            - { address: 127.0.0.1, port: 8000 }
+
+    - name: Enable and start Docker service
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Enable and start Nitro Enclaves Allocator service
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        enabled: true
+        state: started
+
+    - name: Flush handlers before running user-level build tasks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Reset SSH connection to apply ne and docker group memberships
+      ansible.builtin.meta: reset_connection
+
+    - name: Create artifacts/config directory structure on parent host
+      ansible.builtin.file:
+        path: "{{ remote_home }}/artifacts/config"
+        state: directory
+        owner: ec2-user
+        group: ec2-user
+        mode: "0755"
+
+    - name: Upload rotated GPU safetensors shards and index manifest
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ remote_home }}/artifacts/{{ item | basename }}"
+        owner: ec2-user
+        group: ec2-user
+        mode: "0644"
+      with_fileglob:
+        - "{{ artifacts_src }}/gpu_rotated_layers*"
+
+    - name: Upload sealed enclave bundle and wrapped DEK
+      ansible.builtin.copy:
+        src: "{{ artifacts_src }}/{{ item }}"
+        dest: "{{ remote_home }}/artifacts/{{ item }}"
+        owner: ec2-user
+        group: ec2-user
+        mode: "0644"
+      loop:
+        - sealed_bundle.enc
+        - wrapped_dek.bin
+
+    - name: Upload model config.json for enclave and GPU host
+      ansible.builtin.copy:
+        src: "{{ artifacts_src }}/config.json"
+        dest: "{{ remote_home }}/artifacts/config/config.json"
+        owner: ec2-user
+        group: ec2-user
+        mode: "0644"
+
+    - name: Upload shared and aws directories
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/{{ item }}"
+        dest: "{{ remote_home }}/"
+        owner: ec2-user
+        group: ec2-user
+        mode: preserve
+      loop:
+        - shared
+        - aws
+
+    - name: Upload broker_pub.pem and convert to OpenSSH authorized_keys for Enclave login
+      become: false
+      block:
+        - name: Copy broker_pub.pem to remote enclave build context
+          ansible.builtin.copy:
+            src: "{{ broker_pub_pem }}"
+            dest: "{{ remote_home }}/aws/enclave/broker_pub.pem"
+            mode: "0644"
+
+        - name: Convert RSA PEM public key to OpenSSH authorized_keys format
+          ansible.builtin.shell: |
+            ssh-keygen -i -m PKCS8 -f {{ remote_home }}/aws/enclave/broker_pub.pem > {{ remote_home }}/aws/enclave/enclave_authorized_keys
+            chmod 0600 {{ remote_home }}/aws/enclave/enclave_authorized_keys
+          args:
+            executable: /bin/bash
+
+    - name: Create Python 3.11 virtual environment and install GPU requirements
+      become: false
+      ansible.builtin.pip:
+        requirements: "{{ remote_home }}/aws/parent_host/requirements-gpu.txt"
+        virtualenv: "{{ remote_home }}/venv"
+        virtualenv_command: "python3.11 -m venv"
+
+    - name: Build Nitro Enclave Image (.eif)
+      become: false
+      ansible.builtin.command:
+        cmd: "bash {{ remote_home }}/aws/enclave/build_eif.sh"
+        chdir: "{{ remote_home }}"
+      register: eif_build_output
+      changed_when: true
+
+    - name: Extract and display PCR0 measurement from build output
+      ansible.builtin.debug:
+        msg:
+          - "{{ eif_build_output.stdout_lines }}"
+          - "PCR0 Measurement: {{ (eif_build_output.stdout | regex_search('\"PCR0\":\\s*\"([0-9a-fA-F]{96})\"', '\\1')) | first | default('Check stdout above for PCR0') }}"
+
+  handlers:
+    - name: Restart Nitro Enclaves Allocator
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        state: restarted

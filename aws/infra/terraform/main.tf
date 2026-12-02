@@ -38,7 +38,9 @@ locals {
   workload_tag_name = "gpu-enclave-host"
   naming_suffix     = random_string.suffix.result
   project_prefix    = "${local.poc_tag_name}-${local.naming_suffix}"
-  home_ip_cidr = "${chomp(data.http.my_public_ip.response_body)}/32"
+  home_ip_cidr      = "${chomp(data.http.my_public_ip.response_body)}/32"
+  ansible_dir       = "${path.module}/../ansible"
+  ssh_key_filename  = "${local.project_prefix}-host-key.pem"
 }
 
 ################################################################################
@@ -84,21 +86,21 @@ resource "aws_resourcegroups_group" "enclave_resources" {
 }
 
 ################################################################################
-# 4. SSH KEY GENERATION & LOCAL STORAGE
+# 4. PARENT EC2 HOST SSH KEY (SEPARATE FROM BROKER/ENCLAVE KEY)
 ################################################################################
 
-resource "tls_private_key" "enclave_ssh_key" {
+resource "tls_private_key" "host_ssh_key" {
   algorithm = "ED25519"
 }
 
-resource "aws_key_pair" "enclave_key_pair" {
-  key_name   = "${local.project_prefix}-key"
-  public_key = tls_private_key.enclave_ssh_key.public_key_openssh
+resource "aws_key_pair" "host_key_pair" {
+  key_name   = "${local.project_prefix}-host-key"
+  public_key = tls_private_key.host_ssh_key.public_key_openssh
 }
 
-resource "local_sensitive_file" "private_key_pem" {
-  content         = tls_private_key.enclave_ssh_key.private_key_openssh
-  filename        = "${path.module}/${local.project_prefix}-key.pem"
+resource "local_sensitive_file" "host_private_key_pem" {
+  content         = tls_private_key.host_ssh_key.private_key_openssh
+  filename        = "${local.ansible_dir}/${local.ssh_key_filename}"
   file_permission = "0600"
 }
 
@@ -136,7 +138,7 @@ resource "aws_security_group" "enclave_gpu_sg" {
 resource "aws_instance" "g4dn_enclave" {
   ami                    = data.aws_ssm_parameter.al2023_gpu_ami.value
   instance_type          = "g4dn.xlarge"
-  key_name               = aws_key_pair.enclave_key_pair.key_name
+  key_name               = aws_key_pair.host_key_pair.key_name
   vpc_security_group_ids = [aws_security_group.enclave_gpu_sg.id]
 
   enclave_options {
@@ -154,57 +156,55 @@ resource "aws_instance" "g4dn_enclave" {
 }
 
 ################################################################################
-# 6. ANSIBLE CONFIGURATION & AUTOMATED EXECUTION
+# 6. ANSIBLE FILES & SSH READINESS CHECK
 ################################################################################
 
-# Generate ansible.cfg to disable interactive host-key prompts and set defaults
 resource "local_file" "ansible_cfg" {
-  filename = "${path.module}/ansible.cfg"
+  filename = "${local.ansible_dir}/ansible.cfg"
   content  = <<-EOF
     [defaults]
     inventory          = ./inventory.ini
     remote_user        = ec2-user
-    private_key_file   = ./${basename(local_sensitive_file.private_key_pem.filename)}
+    private_key_file   = ./${local.ssh_key_filename}
     host_key_checking  = False
     interpreter_python = auto_silent
+    log_path           = ./ansible.log
+    force_color        = True
 
     [ssh_connection]
     ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   EOF
 }
 
-# Generate dynamic inventory.ini populated with the new EC2 public IP
 resource "local_file" "ansible_inventory" {
-  filename = "${path.module}/inventory.ini"
+  filename = "${local.ansible_dir}/inventory.ini"
   content  = <<-EOF
     [enclave_gpu]
-    ${aws_instance.g4dn_enclave.public_ip} ansible_user=ec2-user ansible_ssh_private_key_file=./${basename(local_sensitive_file.private_key_pem.filename)}
+    ${aws_instance.g4dn_enclave.public_ip} ansible_user=ec2-user ansible_ssh_private_key_file=./${local.ssh_key_filename}
   EOF
 }
 
-# Wait for SSH to become reachable, then run the Ansible playbook automatically
-resource "terraform_data" "run_ansible" {
-  # Re-trigger if the EC2 instance is recreated or the playbook changes
+resource "terraform_data" "wait_for_ssh" {
   triggers_replace = [
-    aws_instance.g4dn_enclave.id,
-    filesha256("${path.module}/setup_enclave.yml")
+    aws_instance.g4dn_enclave.id
   ]
 
   depends_on = [
     aws_instance.g4dn_enclave,
-    local_sensitive_file.private_key_pem,
+    local_sensitive_file.host_private_key_pem,
     local_file.ansible_cfg,
     local_file.ansible_inventory
   ]
 
   provisioner "local-exec" {
-    working_dir = path.module
+    interpreter = ["/bin/bash", "-c"]
+    working_dir = local.ansible_dir
     command     = <<-EOT
-      until ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i ${basename(local_sensitive_file.private_key_pem.filename)} ec2-user@${aws_instance.g4dn_enclave.public_ip} "echo 'SSH is ready'"; do
+      set -euo pipefail
+      until ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i ${local.ssh_key_filename} ec2-user@${aws_instance.g4dn_enclave.public_ip} "echo 'SSH is ready'"; do
         echo "Waiting for EC2 SSH daemon to initialize..."
         sleep 5
       done
-      ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory.ini setup_enclave.yml
     EOT
   }
 }
