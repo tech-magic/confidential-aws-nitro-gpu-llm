@@ -1,0 +1,62 @@
+---
+- name: Step 4b - Sync Parent Host Scripts & Start Detached AWS Enclave Services
+  hosts: enclave_gpu
+  become: false
+
+  vars:
+    repo_root: "{{ playbook_dir }}/../../.."
+    remote_home: "/home/ec2-user"
+
+  tasks:
+    - name: Sync updated parent_host scripts (including vsock_tcp_bridge.py and start_host_services.sh)
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/aws/parent_host/"
+        dest: "{{ remote_home }}/aws/parent_host/"
+        mode: preserve
+
+    - name: Ensure start_host_services.sh is executable
+      ansible.builtin.file:
+        path: "{{ remote_home }}/aws/parent_host/start_host_services.sh"
+        mode: "0755"
+
+    - name: Execute start_host_services.sh in detached background mode
+      ansible.builtin.shell: |
+        nohup bash {{ remote_home }}/aws/parent_host/start_host_services.sh </dev/null >/home/ec2-user/startup_launcher.log 2>&1
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Verify Nitro Enclave and all 4 host daemons are active
+      block:
+        - name: Check enclave state and host processes
+          ansible.builtin.shell: |
+            set -e
+            ENCLAVES=$(nitro-cli describe-enclaves)
+            echo "${ENCLAVES}"
+            echo "${ENCLAVES}" | grep -q '"State": "RUNNING"'
+            pgrep -af "vsock-proxy"
+            pgrep -af "artifact_vsock_server.py"
+            pgrep -af "gpu_vsock_server.py"
+            pgrep -af "vsock_tcp_bridge.py"
+          args:
+            executable: /bin/bash
+          register: verify_out
+          changed_when: false
+      rescue:
+        - name: Print remote startup and GPU logs on failure
+          ansible.builtin.shell: |
+            echo "=== startup_launcher.log ==="
+            cat /home/ec2-user/startup_launcher.log || true
+            echo "=== gpu_server.log ==="
+            cat /home/ec2-user/logs/gpu_server.log || true
+          args:
+            executable: /bin/bash
+          register: remote_logs
+          changed_when: false
+        - name: Fail with remote log output
+          ansible.builtin.fail:
+            msg: "{{ remote_logs.stdout_lines }}"
+
+    - name: Display running enclave and daemon status
+      ansible.builtin.debug:
+        msg: "{{ verify_out.stdout_lines }}"

@@ -4,8 +4,11 @@ import socket
 import struct
 import uuid
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM, DynamicCache
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 VSOCK_PORT = 5000
 DEVICE = "cuda:0"
@@ -48,6 +51,7 @@ def load_rotated_state_dict(artifacts_dir: str, device: str) -> dict[str, torch.
     )
 
 
+@torch.no_grad()
 def load_gpu_backbone(config_dir: str, artifacts_dir: str):
     config = AutoConfig.from_pretrained(config_dir, local_files_only=True)
     if hasattr(config, "quantization_config"):
@@ -60,9 +64,55 @@ def load_gpu_backbone(config_dir: str, artifacts_dir: str):
     del full_model.lm_head
     backbone.to_empty(device=DEVICE)
 
-    state_dict = load_rotated_state_dict(artifacts_dir, device=DEVICE)
-    backbone.load_state_dict(state_dict, strict=True)
-    del state_dict
+    target_params = dict(backbone.named_parameters())
+    target_buffers = dict(backbone.named_buffers())
+    loaded_keys = set()
+
+    index_path = os.path.join(artifacts_dir, "gpu_rotated_layers.safetensors.index.json")
+    single_path = os.path.join(artifacts_dir, "gpu_rotated_layers.safetensors")
+
+    if os.path.exists(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            index_data = json.load(f)
+        shard_files = sorted(set(index_data["weight_map"].values()))
+    elif os.path.exists(single_path):
+        shard_files = ["gpu_rotated_layers.safetensors"]
+    else:
+        raise FileNotFoundError(f"No rotated GPU safetensors found in {artifacts_dir}")
+
+    for shard_name in shard_files:
+        shard_path = os.path.join(artifacts_dir, shard_name)
+        print(f"[GPU-HOST] Streaming {shard_name} directly into {DEVICE}...", flush=True)
+        with safe_open(shard_path, framework="pt", device=DEVICE) as f:
+            for key in f.keys():
+                tensor = f.get_tensor(key)
+                if key in target_params:
+                    target_params[key].data.copy_(tensor)
+                elif key in target_buffers:
+                    target_buffers[key].data.copy_(tensor)
+                else:
+                    raise KeyError(f"Unexpected tensor key in shard: {key}")
+                loaded_keys.add(key)
+                del tensor
+        torch.cuda.empty_cache()
+
+    missing = {
+        k
+        for k in (set(target_params.keys()) | set(target_buffers.keys())) - loaded_keys
+        if not k.endswith("rotary_emb.inv_freq")
+    }
+    if missing:
+        raise RuntimeError(f"Missing rotated tensors: {sorted(missing)}")
+
+    # Recompute non-persistent rotary_emb.inv_freq buffers on cuda:0
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    if hasattr(backbone, "rotary_emb"):
+        backbone.rotary_emb = LlamaRotaryEmbedding(config=config, device=DEVICE)
+    for layer in backbone.layers:
+        if hasattr(layer.self_attn, "rotary_emb"):
+            layer.self_attn.rotary_emb = LlamaRotaryEmbedding(config=config, device=DEVICE)
+
     backbone.eval()
     torch.cuda.empty_cache()
     return backbone

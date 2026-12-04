@@ -9,11 +9,13 @@
     remote_home: "/home/ec2-user"
 
   tasks:
-    - name: Upload shared and aws directories
-      ansible.builtin.copy:
+    - name: Upload shared and aws directories (excluding aws/infra)
+      ansible.posix.synchronize:
         src: "{{ repo_root }}/{{ item }}"
         dest: "{{ remote_home }}/"
-        mode: preserve
+        archive: true
+        rsync_opts:
+          - "--exclude=infra/"
       loop:
         - shared
         - aws

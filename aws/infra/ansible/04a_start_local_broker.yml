@@ -1,0 +1,164 @@
+---
+- name: Step 4a - Stage Local Assets & Start Local Key Broker (127.0.0.1:8080)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    repo_root: "{{ playbook_dir }}/../../.."
+    local_app_dir: "{{ lookup('env', 'HOME') }}/.local/share/nitro-confidential-ai"
+    launch_agents_dir: "{{ lookup('env', 'HOME') }}/Library/LaunchAgents"
+    log_dir: "{{ lookup('env', 'HOME') }}/Library/Logs/nitro-confidential-ai"
+    user_uid: "{{ lookup('pipe', 'id -u') }}"
+    pcr0: "{{ lookup('env', 'EXPECTED_PCR0') }}"
+
+  pre_tasks:
+    - name: Validate EXPECTED_PCR0 environment variable (96-char hex)
+      ansible.builtin.assert:
+        that:
+          - pcr0 | length == 96
+        fail_msg: >
+          Export EXPECTED_PCR0 first:
+          export EXPECTED_PCR0="<96-char-hex-PCR0-from-03_build_enclave>"
+
+    - name: Locate uvicorn binary
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for CAND in \
+          "{{ repo_root }}/.venv/bin/uvicorn" \
+          "{{ repo_root }}/local/obfuscated_llm/.venv/bin/uvicorn" \
+          "$(command -v uvicorn || true)"; do
+          if [[ -n "${CAND}" && -x "${CAND}" ]]; then
+            echo "${CAND}"
+            exit 0
+          fi
+        done
+        echo "ERROR: uvicorn not found" >&2
+        exit 1
+      args:
+        executable: /bin/bash
+      register: uvicorn_lookup
+      changed_when: false
+
+    - name: Set uvicorn binary fact
+      ansible.builtin.set_fact:
+        local_venv_uvicorn: "{{ uvicorn_lookup.stdout | trim }}"
+
+  tasks:
+    - name: Create standard macOS application, LaunchAgents, and log directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ local_app_dir }}/local/broker"
+        - "{{ local_app_dir }}/local/certs"
+        - "{{ local_app_dir }}/shared"
+        - "{{ launch_agents_dir }}"
+        - "{{ log_dir }}"
+
+    - name: Sync latest broker, shared wire module, and broker keys
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: preserve
+      loop:
+        - { src: "{{ repo_root }}/local/broker/", dest: "{{ local_app_dir }}/local/broker/" }
+        - { src: "{{ repo_root }}/shared/", dest: "{{ local_app_dir }}/shared/" }
+        - { src: "{{ repo_root }}/certs/", dest: "{{ local_app_dir }}/local/certs/" }
+
+    - name: Copy AWS Nitro Enclaves Root-G1 certificate into local/certs/
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/local/obfuscated_llm/certs/AWS_NitroEnclaves_Root-G1.pem"
+        dest: "{{ local_app_dir }}/local/certs/AWS_NitroEnclaves_Root-G1.pem"
+        mode: "0644"
+
+    - name: Write launchd plist for Local Key Broker (127.0.0.1:8080)
+      ansible.builtin.copy:
+        dest: "{{ launch_agents_dir }}/com.libramatrix.nitro.broker.plist"
+        mode: "0644"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key>
+            <string>com.libramatrix.nitro.broker</string>
+            <key>WorkingDirectory</key>
+            <string>{{ local_app_dir }}</string>
+            <key>EnvironmentVariables</key>
+            <dict>
+              <key>EXPECTED_PCR0</key>
+              <string>{{ pcr0 }}</string>
+              <key>PYTHONPATH</key>
+              <string>{{ local_app_dir }}:{{ local_app_dir }}/shared</string>
+            </dict>
+            <key>ProgramArguments</key>
+            <array>
+              <string>{{ local_venv_uvicorn }}</string>
+              <string>local.broker.local_key_broker:app</string>
+              <string>--host</string>
+              <string>127.0.0.1</string>
+              <string>--port</string>
+              <string>8080</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+            <key>ThrottleInterval</key>
+            <integer>3</integer>
+            <key>StandardOutPath</key>
+            <string>{{ log_dir }}/key_broker.log</string>
+            <key>StandardErrorPath</key>
+            <string>{{ log_dir }}/key_broker.err.log</string>
+          </dict>
+          </plist>
+
+    - name: Truncate old Key Broker error log and restart launchd service
+      ansible.builtin.shell: |
+        set -e
+        : > "{{ log_dir }}/key_broker.err.log"
+        SVC="com.libramatrix.nitro.broker"
+        PLIST="{{ launch_agents_dir }}/${SVC}.plist"
+        if launchctl print "gui/{{ user_uid }}/${SVC}" >/dev/null 2>&1; then
+          launchctl bootout "gui/{{ user_uid }}/${SVC}" 2>/dev/null || true
+          for _ in $(seq 1 20); do
+            launchctl print "gui/{{ user_uid }}/${SVC}" >/dev/null 2>&1 || break
+            sleep 0.2
+          done
+        fi
+        launchctl bootstrap "gui/{{ user_uid }}" "${PLIST}"
+        launchctl kickstart -k "gui/{{ user_uid }}/${SVC}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Verify Local Key Broker is listening on 127.0.0.1:8080
+      block:
+        - name: Poll port 8080
+          ansible.builtin.shell: |
+            set -e
+            for _ in $(seq 1 10); do
+              if /usr/sbin/lsof -nP -iTCP:8080 -sTCP:LISTEN; then
+                exit 0
+              fi
+              sleep 1
+            done
+            exit 1
+          args:
+            executable: /bin/bash
+          register: broker_verify
+          changed_when: false
+      rescue:
+        - name: Print key_broker.err.log on failure
+          ansible.builtin.command: "cat {{ log_dir }}/key_broker.err.log"
+          register: broker_err
+          changed_when: false
+        - name: Fail with Key Broker traceback
+          ansible.builtin.fail:
+            msg: "{{ broker_err.stdout_lines }}"
+
+    - name: Display active Key Broker listener
+      ansible.builtin.debug:
+        msg: "{{ broker_verify.stdout_lines }}"

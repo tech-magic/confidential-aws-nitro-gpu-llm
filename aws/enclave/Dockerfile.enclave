@@ -5,8 +5,10 @@ RUN dnf install -y python3.11 python3.11-pip openssh-server socat && \
     ssh-keygen -A && \
     mkdir -p /root/.ssh /run/sshd && \
     chmod 700 /root/.ssh && \
-    python3.11 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 && \
+    python3.11 -m pip install --no-cache-dir --upgrade pip && \
     python3.11 -m pip install --no-cache-dir \
+      --extra-index-url https://download.pytorch.org/whl/cpu \
+      torch==2.5.1 \
       transformers==4.46.3 \
       safetensors==0.4.5 \
       cryptography==43.0.3 \
@@ -22,7 +24,9 @@ COPY aws/enclave/*.py /app/
 COPY aws/enclave/enclave_authorized_keys /root/.ssh/authorized_keys
 RUN chmod 600 /root/.ssh/authorized_keys
 
-RUN printf '#!/bin/bash\nset -e\n/usr/sbin/sshd\nsocat VSOCK-LISTEN:22,reuseaddr,fork TCP:127.0.0.1:22 &\nexec python3.11 /app/enclave_worker.py\n' > /app/entrypoint.sh && \
+RUN mkdir -p /run/sshd && \
+    ssh-keygen -A && \
+    printf '#!/bin/bash\n/usr/sbin/sshd || true\nsocat VSOCK-LISTEN:22,reuseaddr,fork TCP:127.0.0.1:22 &\nexec python3.11 -u /app/enclave_worker.py\n' > /app/entrypoint.sh && \
     chmod +x /app/entrypoint.sh
 
 CMD ["/app/entrypoint.sh"]

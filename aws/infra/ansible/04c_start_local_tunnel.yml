@@ -1,0 +1,159 @@
+---
+- name: Step 4c - Start Persistent macOS SSH Tunnel & Connect Enclave to Key Broker
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    ansible_dir: "{{ playbook_dir }}"
+    inventory_file: "{{ playbook_dir }}/inventory.ini"
+    local_app_dir: "{{ lookup('env', 'HOME') }}/.local/share/nitro-confidential-ai"
+    launch_agents_dir: "{{ lookup('env', 'HOME') }}/Library/LaunchAgents"
+    log_dir: "{{ lookup('env', 'HOME') }}/Library/Logs/nitro-confidential-ai"
+    user_uid: "{{ lookup('pipe', 'id -u') }}"
+
+  pre_tasks:
+    - name: Parse EC2 public IP and host SSH key path from inventory.ini
+      ansible.builtin.shell: |
+        set -euo pipefail
+        EC2_IP=$(awk '/^\[enclave_gpu\]/{getline; print $1}' "{{ inventory_file }}")
+        KEY_REL=$(awk '/^\[enclave_gpu\]/{getline; for(i=1;i<=NF;i++) if($i ~ /^ansible_ssh_private_key_file=/){sub("ansible_ssh_private_key_file=","",$i); print $i}}' "{{ inventory_file }}")
+        echo "${EC2_IP}"
+        echo "{{ ansible_dir }}/${KEY_REL#./}"
+      args:
+        executable: /bin/bash
+      register: inv_parsed
+      changed_when: false
+
+    - name: Set parsed inventory facts
+      ansible.builtin.set_fact:
+        ec2_public_ip: "{{ inv_parsed.stdout_lines[0] | trim }}"
+        src_host_key: "{{ inv_parsed.stdout_lines[1] | trim }}"
+
+    - name: Assert parsed EC2 IP and host private key file exist
+      ansible.builtin.assert:
+        that:
+          - ec2_public_ip | length > 0
+          - src_host_key is file
+        fail_msg: "Failed to parse EC2 IP ({{ ec2_public_ip }}) or SSH key ({{ src_host_key }}) from inventory.ini"
+
+    - name: Release any stale remote port 8000 listener on EC2 before connecting tunnel
+      ansible.builtin.shell: |
+        set -e
+        ssh -i "{{ local_app_dir }}/ec2_host_key.pem" \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 \
+            ec2-user@{{ ec2_public_ip }} \
+            "sudo fuser -k 8000/tcp 2>/dev/null || true"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+  tasks:
+    - name: Copy EC2 host SSH private key into standard directory (0600)
+      ansible.builtin.copy:
+        src: "{{ src_host_key }}"
+        dest: "{{ local_app_dir }}/ec2_host_key.pem"
+        mode: "0600"
+
+    - name: Write launchd plist for SSH tunnel (8443, 2222, and reverse 8000 -> 8080)
+      ansible.builtin.copy:
+        dest: "{{ launch_agents_dir }}/com.libramatrix.nitro.tunnel.plist"
+        mode: "0644"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key>
+            <string>com.libramatrix.nitro.tunnel</string>
+            <key>ProgramArguments</key>
+            <array>
+              <string>/usr/bin/ssh</string>
+              <string>-N</string>
+              <string>-o</string>
+              <string>ExitOnForwardFailure=yes</string>
+              <string>-o</string>
+              <string>ServerAliveInterval=30</string>
+              <string>-o</string>
+              <string>ServerAliveCountMax=3</string>
+              <string>-o</string>
+              <string>StrictHostKeyChecking=no</string>
+              <string>-o</string>
+              <string>UserKnownHostsFile=/dev/null</string>
+              <string>-i</string>
+              <string>{{ local_app_dir }}/ec2_host_key.pem</string>
+              <string>-L</string>
+              <string>8443:127.0.0.1:8443</string>
+              <string>-L</string>
+              <string>2222:127.0.0.1:2222</string>
+              <string>-R</string>
+              <string>8000:127.0.0.1:8080</string>
+              <string>ec2-user@{{ ec2_public_ip }}</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+            <key>ThrottleInterval</key>
+            <integer>5</integer>
+            <key>StandardOutPath</key>
+            <string>{{ log_dir }}/ssh_tunnel.log</string>
+            <key>StandardErrorPath</key>
+            <string>{{ log_dir }}/ssh_tunnel.err.log</string>
+          </dict>
+          </plist>
+
+    - name: Truncate old tunnel error log and restart launchd tunnel service
+      ansible.builtin.shell: |
+        set -e
+        : > "{{ log_dir }}/ssh_tunnel.err.log"
+        SVC="com.libramatrix.nitro.tunnel"
+        PLIST="{{ launch_agents_dir }}/${SVC}.plist"
+        if launchctl print "gui/{{ user_uid }}/${SVC}" >/dev/null 2>&1; then
+          launchctl bootout "gui/{{ user_uid }}/${SVC}" 2>/dev/null || true
+          for _ in $(seq 1 20); do
+            launchctl print "gui/{{ user_uid }}/${SVC}" >/dev/null 2>&1 || break
+            sleep 0.2
+          done
+        fi
+        launchctl bootstrap "gui/{{ user_uid }}" "${PLIST}"
+        launchctl kickstart -k "gui/{{ user_uid }}/${SVC}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Verify SSH tunnel local listeners (8443 & 2222) are active
+      block:
+        - name: Poll ports 8443 and 2222
+          ansible.builtin.shell: |
+            set -e
+            for _ in $(seq 1 10); do
+              if /usr/sbin/lsof -nP -iTCP:8443 -sTCP:LISTEN >/dev/null 2>&1 && \
+                 /usr/sbin/lsof -nP -iTCP:2222 -sTCP:LISTEN >/dev/null 2>&1; then
+                /usr/sbin/lsof -nP -iTCP:8443 -sTCP:LISTEN
+                /usr/sbin/lsof -nP -iTCP:2222 -sTCP:LISTEN
+                exit 0
+              fi
+              sleep 1
+            done
+            exit 1
+          args:
+            executable: /bin/bash
+          register: tunnel_verify
+          changed_when: false
+      rescue:
+        - name: Print ssh_tunnel.err.log on failure
+          ansible.builtin.command: "cat {{ log_dir }}/ssh_tunnel.err.log"
+          register: tunnel_err
+          changed_when: false
+        - name: Fail with SSH tunnel error
+          ansible.builtin.fail:
+            msg: "{{ tunnel_err.stdout_lines }}"
+
+    - name: Display active SSH tunnel endpoints
+      ansible.builtin.debug:
+        msg:
+          - "EC2 Target: ec2-user@{{ ec2_public_ip }}"
+          - "{{ tunnel_verify.stdout_lines }}"
