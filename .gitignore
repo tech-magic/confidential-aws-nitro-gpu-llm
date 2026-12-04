@@ -66,6 +66,10 @@ override.tf.json
 .terraformrc
 terraform.rc
 
+ansible.log
+ansible.cfg
+inventory.ini
+
 # ==============================================================================
 # 5. GENERATED ENCLAVE & MODEL BUILD ARTIFACTS
 # These files are huge (often gigabytes) and are compiled/encrypted outputs 
