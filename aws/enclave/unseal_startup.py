@@ -188,9 +188,13 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
     print("[ENCLAVE] Generating NSM attestation document + ephemeral RSA-2048 key...", flush=True)
     eph_priv, att_doc = generate_attested_session_keys(hpke_pk_raw=hpke_pk_raw)
 
+    if not hpke_pk_raw:
+        raise ValueError("hpke_pk_raw is required for Key Broker attestation binding")
+
     req_payload = {
         "attestation_doc_b64": base64.b64encode(att_doc).decode("ascii"),
         "wrapped_dek_b64": base64.b64encode(wrapped_dek).decode("ascii"),
+        "hpke_pk_b64": base64.b64encode(hpke_pk_raw).decode("ascii"),
     }
 
     while True:

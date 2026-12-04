@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding
 from fastapi import FastAPI, HTTPException, Request
 from pycose.keys import EC2Key
-from pycose.messages import Sign1Message
+from pycose.messages import CoseMessage, Sign1Message
 from pydantic import BaseModel
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../shared")))
@@ -36,8 +36,19 @@ class UnsealRequest(BaseModel):
     hpke_pk_b64: str
 
 
+def decode_nsm_cose_sign1(att_bytes: bytes) -> Sign1Message:
+    """Decode AWS /dev/nsm attestation document (which omits outer CBOR Tag 18)."""
+    if att_bytes and att_bytes[0] == 0x84:
+        # Prepend CBOR Tag 18 (0xD2 = major type 6, additional info 18) for COSE_Sign1
+        att_bytes = b"\xd2" + att_bytes
+    cose_msg = CoseMessage.decode(att_bytes)
+    if not isinstance(cose_msg, Sign1Message):
+        raise ValueError(f"Expected COSE Sign1Message, got {type(cose_msg).__name__}")
+    return cose_msg
+
+
 def verify_nitro_attestation(att_bytes: bytes) -> dict:
-    cose_msg = Sign1Message.decode(att_bytes)
+    cose_msg = decode_nsm_cose_sign1(att_bytes)
     payload = cbor2.loads(cose_msg.payload)
 
     leaf_cert = x509.load_der_x509_certificate(payload["certificate"])
@@ -91,7 +102,7 @@ def unseal_dek(req: UnsealRequest):
 
     ATTESTED_STATE["hpke_pk_raw"] = hpke_pk_raw
     ATTESTED_STATE["pcr0"] = pcr0_hex
-    print(f"[BROKER] Attested Enclave PCR0={pcr0_hex[:16]}... | Registered X25519 HPKE key.")
+    print(f"[BROKER] Attested Enclave PCR0={pcr0_hex[:16]}... | Registered X25519 HPKE key.", flush=True)
     return {"ephemeral_wrapped_dek_b64": base64.b64encode(re_wrapped_dek).decode("ascii")}
 
 
