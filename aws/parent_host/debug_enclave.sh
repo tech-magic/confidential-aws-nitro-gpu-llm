@@ -6,9 +6,9 @@ VENV_PY="/home/ec2-user/venv/bin/python"
 PARENT_DIR="/home/ec2-user/aws/parent_host"
 LOG_DIR="/home/ec2-user/logs"
 ENCLAVE_CID=16
-ENCLAVE_MEM_MIB=6144
+ENCLAVE_MEM_MIB=8192
 ENCLAVE_CPUS=2
-CONSOLE_TIMEOUT="${1:-15}"
+CONSOLE_TIMEOUT="${1:-45}"
 
 mkdir -p "${LOG_DIR}"
 

@@ -1,11 +1,11 @@
 ---
-- name: Part 1 - Prepare EC2 Host & Configure Nitro Enclave Allocator (6144 MiB / 2 vCPUs)
+- name: Part 1 - Prepare EC2 Host & Configure Nitro Enclave Allocator (10240 MiB / 2 vCPUs)
   hosts: enclave_gpu
   become: true
 
   vars:
     remote_home: "/home/ec2-user"
-    enclave_memory_mib: 6144
+    enclave_memory_mib: 8192
     enclave_cpu_count: 2
 
   tasks:
@@ -29,7 +29,12 @@
           - docker
         append: true
 
-    - name: Configure Nitro Enclaves allocator (6144 MiB RAM, 2 vCPUs max on g4dn.xlarge)
+    - name: Terminate any running Nitro Enclave before reconfiguring allocator
+      ansible.builtin.command: nitro-cli terminate-enclave --all
+      changed_when: false
+      failed_when: false
+
+    - name: Configure Nitro Enclaves allocator (8192 MiB RAM, 2 vCPUs max on g4dn.xlarge)
       ansible.builtin.copy:
         dest: /etc/nitro_enclaves/allocator.yaml
         owner: root
@@ -39,7 +44,13 @@
           ---
           memory_mib: {{ enclave_memory_mib }}
           cpu_count: {{ enclave_cpu_count }}
-      notify: Restart Nitro Enclaves Allocator
+      register: allocator_cfg
+
+    - name: Enable and start Nitro Enclaves Allocator service
+      ansible.builtin.systemd:
+        name: nitro-enclaves-allocator.service
+        enabled: true
+        state: "{{ 'restarted' if allocator_cfg.changed else 'started' }}"
 
     - name: Configure vsock-proxy allowlist for localhost:8000
       ansible.builtin.copy:
@@ -73,9 +84,3 @@
         owner: ec2-user
         group: ec2-user
         mode: "0755"
-
-  handlers:
-    - name: Restart Nitro Enclaves Allocator
-      ansible.builtin.systemd:
-        name: nitro-enclaves-allocator.service
-        state: restarted

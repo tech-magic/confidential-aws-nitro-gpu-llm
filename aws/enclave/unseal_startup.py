@@ -3,6 +3,7 @@ import ctypes
 import fcntl
 import io
 import os
+import gc
 import json
 import socket
 import struct
@@ -16,7 +17,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ARTIFACT_VSOCK_CID = 3
 ARTIFACT_VSOCK_PORT = 5001
-BROKER_UNSEAL_URL = "http://127.0.0.1:8000/unseal-dek"
 UNSEAL_DIR = "/tmp/enclave_secrets"
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity bound
 
@@ -172,13 +172,18 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
     os.makedirs(unseal_dir, exist_ok=True)
     os.chmod(unseal_dir, 0o700)
 
-    print("[ENCLAVE] Fetching wrapped DEK, sealed bundle, and config from host...", flush=True)
+    print("[ENCLAVE] Fetching wrapped_dek.bin from host...", flush=True)
     wrapped_dek = fetch_host_artifact("wrapped_dek.bin")
-    sealed_bundle = fetch_host_artifact("sealed_bundle.enc")
-    config_bytes = fetch_host_artifact("config/config.json")
+    print(f"[ENCLAVE] Fetched wrapped_dek.bin ({len(wrapped_dek)} bytes).", flush=True)
 
+    print("[ENCLAVE] Fetching sealed_bundle.enc from host...", flush=True)
+    sealed_bundle = fetch_host_artifact("sealed_bundle.enc")
+    print(f"[ENCLAVE] Fetched sealed_bundle.enc ({len(sealed_bundle)} bytes).", flush=True)
+
+    config_bytes = fetch_host_artifact("config/config.json")
     with open(os.path.join(unseal_dir, "config.json"), "wb") as f:
         f.write(config_bytes)
+    print("[ENCLAVE] Fetched config/config.json.", flush=True)
 
     print("[ENCLAVE] Generating NSM attestation document + ephemeral RSA-2048 key...", flush=True)
     eph_priv, att_doc = generate_attested_session_keys(hpke_pk_raw=hpke_pk_raw)
@@ -188,20 +193,19 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
         "wrapped_dek_b64": base64.b64encode(wrapped_dek).decode("ascii"),
     }
 
-    with httpx.Client(timeout=60.0) as client:
-        while True:
-            try:
-                resp_json = post_vsock_json(ARTIFACT_VSOCK_CID, 8000, "/unseal-dek", req_payload)
-                ephemeral_wrapped_dek = base64.b64decode(
-                    resp_json["ephemeral_wrapped_dek_b64"]
-                )
-                break
-            except Exception as exc:
-                print(
-                    f"[ENCLAVE] Waiting for Key Broker over vsock:3:8000 ({exc})...",
-                    flush=True,
-                )
-                time.sleep(3)
+    while True:
+        try:
+            resp_json = post_vsock_json(ARTIFACT_VSOCK_CID, 8000, "/unseal-dek", req_payload)
+            ephemeral_wrapped_dek = base64.b64decode(
+                resp_json["ephemeral_wrapped_dek_b64"]
+            )
+            break
+        except Exception as exc:
+            print(
+                f"[ENCLAVE] Waiting for Key Broker over vsock:3:8000 ({exc})...",
+                flush=True,
+            )
+            time.sleep(3)
 
     dek = eph_priv.decrypt(
         ephemeral_wrapped_dek,
@@ -212,13 +216,17 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
         ),
     )
 
-    nonce, ciphertext = sealed_bundle[:12], sealed_bundle[12:]
-    tar_bytes = AESGCM(dek).decrypt(nonce, ciphertext, None)
+    print("[ENCLAVE] Decrypting sealed_bundle.enc via AES-GCM...", flush=True)
+    nonce = bytes(sealed_bundle[:12])
+    tar_bytes = AESGCM(dek).decrypt(nonce, memoryview(sealed_bundle)[12:], None)
     del dek, sealed_bundle
+    gc.collect()
 
+    print("[ENCLAVE] Extracting decrypted tar.gz into tmpfs...", flush=True)
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
         tar.extractall(path=unseal_dir, filter="data")
     del tar_bytes
+    gc.collect()
 
     print(f"[ENCLAVE] Unsealed enclave secrets in tmpfs: {unseal_dir}", flush=True)
     return unseal_dir
