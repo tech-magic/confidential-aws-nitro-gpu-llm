@@ -52,7 +52,7 @@
         mode: "0755"
       loop:
         - "{{ local_app_dir }}/local/broker"
-        - "{{ local_app_dir }}/local/certs"
+        - "{{ local_app_dir }}/local/obfuscated_llm/certs"
         - "{{ local_app_dir }}/shared"
         - "{{ launch_agents_dir }}"
         - "{{ log_dir }}"
@@ -65,13 +65,7 @@
       loop:
         - { src: "{{ repo_root }}/local/broker/", dest: "{{ local_app_dir }}/local/broker/" }
         - { src: "{{ repo_root }}/shared/", dest: "{{ local_app_dir }}/shared/" }
-        - { src: "{{ repo_root }}/certs/", dest: "{{ local_app_dir }}/local/certs/" }
-
-    - name: Copy AWS Nitro Enclaves Root-G1 certificate into local/certs/
-      ansible.builtin.copy:
-        src: "{{ repo_root }}/local/obfuscated_llm/certs/AWS_NitroEnclaves_Root-G1.pem"
-        dest: "{{ local_app_dir }}/local/certs/AWS_NitroEnclaves_Root-G1.pem"
-        mode: "0644"
+        - { src: "{{ repo_root }}/local/obfuscated_llm/certs/", dest: "{{ local_app_dir }}/local/obfuscated_llm/certs/" }
 
     - name: Write launchd plist for Local Key Broker (127.0.0.1:8080)
       ansible.builtin.copy:

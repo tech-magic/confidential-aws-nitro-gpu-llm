@@ -6,7 +6,7 @@
 echo "=== 1. KEY BROKER ATTESTATION LOG ===" && \
 cat ~/Library/Logs/nitro-confidential-ai/key_broker.err.log && \
 echo "=== 2. ENCLAVE TMPFS SECRETS (SSH PORT 2222) ===" && \
-ssh -i /Users/wperera/Desktop/vu_impl/confidential-aws-nitro-gpu-llm/certs/broker_priv.pem \
+ssh -i /Users/wperera/Desktop/vu_impl/confidential-aws-nitro-gpu-llm/local/obfuscated_llm/certs/broker_priv.pem \
     -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     root@127.0.0.1 "ls -lh /tmp/enclave_secrets" && \
 echo "=== 3. GPU BACKBONE SERVER LOG ===" && \

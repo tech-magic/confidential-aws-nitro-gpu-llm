@@ -47,7 +47,9 @@ except Exception:
     raise
 
 ENCLAVE_INGRESS_URL = os.environ.get("ENCLAVE_INGRESS_URL", "http://127.0.0.1:8443/hpke/infer")
-CERT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../certs"))
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+CERT_DIR = os.path.join(REPO_ROOT, "local", "obfuscated_llm", "certs")
 ROOT_CERT_PATH = os.path.join(CERT_DIR, "AWS_NitroEnclaves_Root-G1.pem")
 BROKER_PRIV_PATH = os.path.join(CERT_DIR, "broker_priv.pem")
 

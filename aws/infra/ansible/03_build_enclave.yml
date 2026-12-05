@@ -5,7 +5,7 @@
 
   vars:
     repo_root: "{{ playbook_dir }}/../../.."
-    broker_pub_pem: "{{ playbook_dir }}/../../../certs/broker_pub.pem"
+    broker_pub_pem: "{{ repo_root }}/local/obfuscated_llm/certs/broker_pub.pem"
     remote_home: "/home/ec2-user"
 
   tasks:

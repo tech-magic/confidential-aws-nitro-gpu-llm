@@ -1,7 +1,6 @@
 import base64
 import ctypes
 import fcntl
-import io
 import os
 import gc
 import json
@@ -10,7 +9,7 @@ import struct
 import tarfile
 import time
 import cbor2
-import httpx
+import struct
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -128,12 +127,12 @@ def get_attestation_doc(
     return decoded["Attestation"]["document"]
 
 
-def recv_exact(conn: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
-        chunk = conn.recv(min(65536, n - len(buf)))
+        chunk = sock.recv(min(n - len(buf), 1048576))
         if not chunk:
-            raise ConnectionError("Host vsock closed early")
+            raise ConnectionError(f"Unexpected EOF from host vsock after {len(buf)}/{n} bytes")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -145,12 +144,12 @@ def fetch_host_artifact(filename: str) -> bytes:
             s.connect((ARTIFACT_VSOCK_CID, ARTIFACT_VSOCK_PORT))
             name_bytes = filename.encode("utf-8")
             s.sendall(struct.pack("!I", len(name_bytes)) + name_bytes)
-            (data_len,) = struct.unpack("!Q", recv_exact(s, 8))
+            (data_len,) = struct.unpack("!Q", _recv_exact(s, 8))
             if data_len == 0:
                 raise FileNotFoundError(f"Host artifact missing: {filename}")
             if data_len > MAX_ARTIFACT_BYTES:
                 raise ValueError(f"Invalid artifact length {data_len} for {filename}")
-            return recv_exact(s, data_len)
+            return _recv_exact(s, data_len)
         except (ConnectionResetError, ConnectionRefusedError, TimeoutError, OSError) as exc:
             print(f"[ENCLAVE] Waiting for host artifact server on vsock:{ARTIFACT_VSOCK_PORT} ({exc})...", flush=True)
             time.sleep(2)
@@ -172,18 +171,12 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
     os.makedirs(unseal_dir, exist_ok=True)
     os.chmod(unseal_dir, 0o700)
 
-    print("[ENCLAVE] Fetching wrapped_dek.bin from host...", flush=True)
+    print("[ENCLAVE] Fetching wrapped_dek.bin and config/config.json from host...", flush=True)
     wrapped_dek = fetch_host_artifact("wrapped_dek.bin")
-    print(f"[ENCLAVE] Fetched wrapped_dek.bin ({len(wrapped_dek)} bytes).", flush=True)
-
-    print("[ENCLAVE] Fetching sealed_bundle.enc from host...", flush=True)
-    sealed_bundle = fetch_host_artifact("sealed_bundle.enc")
-    print(f"[ENCLAVE] Fetched sealed_bundle.enc ({len(sealed_bundle)} bytes).", flush=True)
-
     config_bytes = fetch_host_artifact("config/config.json")
     with open(os.path.join(unseal_dir, "config.json"), "wb") as f:
         f.write(config_bytes)
-    print("[ENCLAVE] Fetched config/config.json.", flush=True)
+    print(f"[ENCLAVE] Fetched wrapped_dek.bin ({len(wrapped_dek)} B) and config.json.", flush=True)
 
     print("[ENCLAVE] Generating NSM attestation document + ephemeral RSA-2048 key...", flush=True)
     eph_priv, att_doc = generate_attested_session_keys(hpke_pk_raw=hpke_pk_raw)
@@ -200,15 +193,10 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
     while True:
         try:
             resp_json = post_vsock_json(ARTIFACT_VSOCK_CID, 8000, "/unseal-dek", req_payload)
-            ephemeral_wrapped_dek = base64.b64decode(
-                resp_json["ephemeral_wrapped_dek_b64"]
-            )
+            ephemeral_wrapped_dek = base64.b64decode(resp_json["ephemeral_wrapped_dek_b64"])
             break
         except Exception as exc:
-            print(
-                f"[ENCLAVE] Waiting for Key Broker over vsock:3:8000 ({exc})...",
-                flush=True,
-            )
+            print(f"[ENCLAVE] Waiting for Key Broker over vsock:3:8000 ({exc})...", flush=True)
             time.sleep(3)
 
     dek = eph_priv.decrypt(
@@ -219,20 +207,63 @@ def unseal_to_shm(hpke_pk_raw: bytes | None = None, unseal_dir: str = UNSEAL_DIR
             label=None,
         ),
     )
+    aesgcm = AESGCM(dek)
+    del dek, eph_priv, wrapped_dek
 
-    print("[ENCLAVE] Decrypting sealed_bundle.enc via AES-GCM...", flush=True)
-    nonce = bytes(sealed_bundle[:12])
-    tar_bytes = AESGCM(dek).decrypt(nonce, memoryview(sealed_bundle)[12:], None)
-    del dek, sealed_bundle
+    print("[ENCLAVE] Streaming & decrypting 16 MB AES-GCM chunks from sealed_bundle.enc...", flush=True)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+
+    if pid == 0:
+        # Child: read decrypted tar stream from pipe and extract directly into tmpfs (mode="r|")
+        os.close(write_fd)
+        try:
+            with os.fdopen(read_fd, "rb") as pipe_in:
+                with tarfile.open(fileobj=pipe_in, mode="r|") as tar:
+                    tar.extractall(path=unseal_dir, filter="data")
+            os._exit(0)
+        except Exception as exc:
+            print(f"[ENCLAVE] Tar extraction child failed: {exc}", flush=True)
+            os._exit(1)
+
+    # Parent: stream sealed_bundle.enc over vsock:3:5001, decrypt each chunk with AAD=idx, write to pipe
+    os.close(read_fd)
+    idx = 0
+    total_ct_bytes = 0
+    try:
+        vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        vsock.connect((ARTIFACT_VSOCK_CID, ARTIFACT_VSOCK_PORT))
+        # Request sealed_bundle.enc using the same framing as fetch_host_artifact
+        name_bytes = b"sealed_bundle.enc"
+        vsock.sendall(struct.pack("!I", len(name_bytes)) + name_bytes)
+        (archive_size,) = struct.unpack("!Q", _recv_exact(vsock, 8))
+        print(f"[ENCLAVE] Connected to sealed_bundle.enc stream ({archive_size} bytes)...", flush=True)
+
+        with os.fdopen(write_fd, "wb") as pipe_out:
+            while True:
+                (ct_len,) = struct.unpack("!I", _recv_exact(vsock, 4))
+                if ct_len == 0:
+                    print(f"[ENCLAVE] Reached EOF sentinel after {idx} chunks ({total_ct_bytes} bytes).", flush=True)
+                    break
+                nonce = _recv_exact(vsock, 12)
+                ct = _recv_exact(vsock, ct_len)
+                pt_chunk = aesgcm.decrypt(nonce, ct, struct.pack("!Q", idx))
+                pipe_out.write(pt_chunk)
+                total_ct_bytes += ct_len
+                idx += 1
+                if idx % 16 == 0:
+                    print(f"[ENCLAVE] Decrypted {idx} chunks ({total_ct_bytes // (1024 * 1024)} MiB)...", flush=True)
+        vsock.close()
+    except Exception:
+        os.waitpid(pid, 0)
+        raise
+
+    _, status = os.waitpid(pid, 0)
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise RuntimeError(f"Tar extraction child exited abnormally (status={status})")
+
     gc.collect()
-
-    print("[ENCLAVE] Extracting decrypted tar.gz into tmpfs...", flush=True)
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
-        tar.extractall(path=unseal_dir, filter="data")
-    del tar_bytes
-    gc.collect()
-
-    print(f"[ENCLAVE] Unsealed enclave secrets in tmpfs: {unseal_dir}", flush=True)
+    print(f"[ENCLAVE] Unsealed {idx} chunks into tmpfs: {unseal_dir}", flush=True)
     return unseal_dir
 
 
