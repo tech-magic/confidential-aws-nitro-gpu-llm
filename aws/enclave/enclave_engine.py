@@ -225,7 +225,12 @@ class EnclaveConfidentialEngine:
 
     @torch.no_grad()
     def generate_chat_completion(
-        self, messages: list[dict] | str, max_new_tokens: int = 128
+        self,
+        messages: list[dict] | str,
+        max_new_tokens: int = 128,
+        repetition_penalty: float = 1.15,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
     ) -> str:
         if isinstance(messages, list):
             prompt = self.tokenizer.apply_chat_template(
@@ -234,7 +239,21 @@ class EnclaveConfidentialEngine:
         else:
             prompt = messages
 
-        input_ids = self.tokenizer(prompt, return_tensors="pt").input_ids
+        # Avoid duplicate <|begin_of_text|> when chat_template already includes BOS
+        add_special = not (
+            self.tokenizer.bos_token and prompt.startswith(self.tokenizer.bos_token)
+        )
+        input_ids = self.tokenizer(
+            prompt, return_tensors="pt", add_special_tokens=add_special
+        ).input_ids
+
+        eot_id = self.tokenizer.convert_tokens_to_ids("<|eot_id|>")
+        stop_ids = {
+            tid
+            for tid in (self.tokenizer.eos_token_id, eot_id)
+            if isinstance(tid, int) and tid >= 0
+        }
+
         sid = uuid.uuid4().bytes
         gen_ids: List[int] = []
 
@@ -254,8 +273,32 @@ class EnclaveConfidentialEngine:
                 plain_hidden = (enc_last.to(DTYPE_COMPUTE) @ self.T_inv_T).to(
                     DTYPE_WIRE
                 )
-                next_id = int(torch.argmax(self.lm_head(plain_hidden), dim=-1).item())
-                if next_id == self.tokenizer.eos_token_id:
+                logits = self.lm_head(plain_hidden).squeeze(0).to(DTYPE_COMPUTE)
+
+                # Apply repetition penalty over generated tokens so greedy/low-temp decoding never loops
+                if repetition_penalty != 1.0 and gen_ids:
+                    seen = torch.tensor(list(set(gen_ids)), dtype=torch.long)
+                    scores = logits[seen]
+                    logits[seen] = torch.where(
+                        scores > 0,
+                        scores / repetition_penalty,
+                        scores * repetition_penalty,
+                    )
+
+                if temperature and temperature > 0.0:
+                    probs = torch.softmax(logits / temperature, dim=-1)
+                    sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                    mask = cumulative_probs - sorted_probs > top_p
+                    sorted_probs[mask] = 0.0
+                    sorted_probs /= sorted_probs.sum()
+                    next_id = int(
+                        sorted_indices[torch.multinomial(sorted_probs, num_samples=1)].item()
+                    )
+                else:
+                    next_id = int(torch.argmax(logits, dim=-1).item())
+
+                if next_id in stop_ids:
                     break
                 gen_ids.append(next_id)
 
@@ -272,6 +315,9 @@ class EnclaveConfidentialEngine:
             return self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         finally:
             self.kv_caches.pop(sid, None)
-            sock.sendall(struct.pack("!B", CMD_FREE_SESSION))
-            recv_exact(sock, 4)
+            try:
+                sock.sendall(struct.pack("!B", CMD_FREE_SESSION))
+                recv_exact(sock, 4)
+            except OSError:
+                pass
             sock.close()
