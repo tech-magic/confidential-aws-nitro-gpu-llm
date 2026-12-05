@@ -148,9 +148,10 @@ def hpke_open_request(recipient_keypair, envelope: dict) -> tuple[bytes, bytes]:
     ct = base64.b64decode(envelope["ciphertext_b64"])
     
     # Step B: Combine the sender's temporary key ('enc'), our own secret private key
-    # ('recipient_keypair'), and the app stamp ('APP_INFO') to recreate the exact same
+    # ('recipient_keypair.private_key'), and the app stamp ('APP_INFO') to recreate the exact same
     # encryption session the sender had.
-    recip_ctx = SUITE.create_recipient_context(enc, recipient_keypair, info=APP_INFO)
+    skr = getattr(recipient_keypair, "private_key", recipient_keypair)
+    recip_ctx = SUITE.create_recipient_context(enc, skr, info=APP_INFO)
     
     # Step C: Unlock ("open") the scrambled message ('ct'). It also checks that the
     # tamper-evident label ("openai-req") matches what the sender used.
