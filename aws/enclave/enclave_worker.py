@@ -46,6 +46,14 @@ app = FastAPI()
 HPKE_KEYPAIR, HPKE_PK_RAW = generate_enclave_hpke_keypair()
 ENGINE: EnclaveConfidentialEngine | None = None
 
+LLAMA3_CHAT_TEMPLATE = (
+    r"{% for message in messages %}"
+    r"{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' }}"
+    r"{% endfor %}"
+    r"{% if add_generation_prompt %}"
+    r"{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}"
+    r"{% endif %}"
+)
 
 class HpkeEnvelope(BaseModel):
     enc_b64: str
@@ -83,6 +91,9 @@ if __name__ == "__main__":
 
         logger.info("Initializing EnclaveConfidentialEngine from %s...", UNSEAL_DIR)
         ENGINE = EnclaveConfidentialEngine(UNSEAL_DIR)
+        if not getattr(ENGINE.tokenizer, "chat_template", None):
+            ENGINE.tokenizer.chat_template = LLAMA3_CHAT_TEMPLATE
+        
         gc.collect()
         logger.info("EnclaveConfidentialEngine loaded successfully. Binding vsock:8443...")
 
