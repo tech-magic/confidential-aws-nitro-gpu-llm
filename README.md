@@ -1,24 +1,24 @@
-# CipherWeave
+# ConfAICloud
 
 ## **Privacy-preserving LLM hosting through secret weight transformations, attested enclaves and proprietary fine-tuning.**
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-CipherWeave is a research architecture for running large language models (LLMs) on cloud GPUs while reducing the exposure of private prompts, responses and proprietary model parameters to the cloud host. It combines conventional encryption, hardware-isolated execution and mathematical obfuscation rather than requiring every calculation to run inside an expensive confidential GPU.
+ConfAICloud is a research architecture for running large language models (LLMs) on cloud GPUs while reducing the exposure of private prompts, responses and proprietary model parameters to the cloud host. It combines conventional encryption, hardware-isolated execution and mathematical obfuscation rather than requiring every calculation to run inside an expensive confidential GPU.
 
 **Research publication title:** *Towards Confidential LLM Inference on Untrusted GPUs via Secret Weight Transformations, Attested Enclaves and Proprietary Fine-Tuning*
 
-## Concept visualization
+## Concept Visualization
 
-![CipherWeave concept visualization — private model preparation, attested deployment and split GPU inference](docs/concept_visualization.png)
+![ConfAICloud concept visualization — private model preparation, attested deployment and split GPU inference](docs/concept_visualization.png)
 
 > **Reading the diagram:** The confidentiality claims in the illustration represent the design objective. The GPU-side transformations are not proven encryption, and resistance to reconstruction of private text remains a research question.
 
-## 1. The problem CipherWeave addresses
+## 1. The problem ConfAICloud addresses
 
 - An LLM turns text into numbers, performs billions of mathematical operations and converts the results back into text.
 - Ordinary cloud hosting may expose these numbers, model weights and conversation history to a compromised host with sufficient privileges, even when network traffic and disks are encrypted.
 - A GPU is excellent at large matrix calculations, but an ordinary GPU does not necessarily provide a confidential execution boundary.
-- CipherWeave aims to retain GPU acceleration while keeping the most sensitive assets and operations within a hardware-isolated trusted environment.
+- ConfAICloud aims to retain GPU acceleration while keeping the most sensitive assets and operations within a hardware-isolated trusted environment.
 
 **Analogy:** Imagine a private office with a powerful calculator outside it. The office keeps the original documents, secret instructions and final decisions inside, and sends numerical tasks to the calculator. The challenge is ensuring that the calculator's observations do not reveal the documents.
 
@@ -72,7 +72,7 @@ The algebra is `(xT)(T⁻¹W) = xW`. The result is preserved in exact arithmetic
 
 ## 5. Verify the enclave before releasing keys
 
-AWS Nitro Enclaves provide the reference trusted execution environment (TEE) for CipherWeave.
+AWS Nitro Enclaves provide the reference trusted execution environment (TEE) for ConfAICloud.
 
 - Start an enclave on a compatible EC2 parent instance.
 - Obtain a signed Nitro attestation document containing measurements of the enclave and a fresh challenge and enclave-controlled public key as appropriate.
@@ -138,7 +138,7 @@ These layers address different exposure points: storage, network transport, key 
 
 ## 9. Threat model and security boundaries
 
-CipherWeave targets an adversary with access to the cloud parent host, GPU memory or enclave–GPU communication, including a compromised privileged host administrator. It assumes the on-premises environment, key broker, approved enclave software, cryptographic implementations and underlying TEE trust mechanisms are trustworthy.
+ConfAICloud targets an adversary with access to the cloud parent host, GPU memory or enclave–GPU communication, including a compromised privileged host administrator. It assumes the on-premises environment, key broker, approved enclave software, cryptographic implementations and underlying TEE trust mechanisms are trustworthy.
 
 | Asset or observation | Intended exposure to the untrusted host |
 | --- | --- |
@@ -156,11 +156,11 @@ For a projection with transformed weights `T⁻¹W_Q`, the GPU computes `(xT)(T�
 
 Unknown fine-tuned weights and secret transformations may complicate reconstruction, but do not prove that reconstruction is impossible. Known or chosen inputs, public base-model weights, repeated observations and learned inversion techniques must be considered. An untrusted GPU may also alter results, so confidentiality and computation integrity are separate concerns.
 
-CipherWeave therefore does **not** currently establish full cryptographic confidentiality during GPU execution or guarantee that every cloud administrator is unable to infer plaintext. Stronger guarantees would require a validated protocol or an appropriate attested confidential GPU environment, with its own explicit threat model.
+ConfAICloud therefore does **not** currently establish full cryptographic confidentiality during GPU execution or guarantee that every cloud administrator is unable to infer plaintext. Stronger guarantees would require a validated protocol or an appropriate attested confidential GPU environment, with its own explicit threat model.
 
 ## 10. Hosting in any cloud: portability by design
 
-CipherWeave separates the application and mathematical transformations from provider-specific attestation and trusted execution services. AWS Nitro Enclaves are the reference design, not a universal cloud interface.
+ConfAICloud separates the application and mathematical transformations from provider-specific attestation and trusted execution services. AWS Nitro Enclaves are the reference design, not a universal cloud interface.
 
 - **AWS:** Nitro Enclave, EC2 parent host, virtual socket relay and external key broker.
 - **Azure or Google Cloud:** Candidate confidential VM or TEE offerings, subject to verification of the available isolation, attestation and GPU connectivity properties.
@@ -192,7 +192,7 @@ These are prospective applications, not claims of regulatory compliance or produ
 
 ## Research status
 
-CipherWeave is presented as a research architecture. The central research question is whether secret weight transformations and proprietary fine-tuning, combined with attested CPU isolation and conventional encryption, can provide useful resistance to reconstruction attacks while retaining the performance benefits of ordinary cloud GPUs. Security claims should be supported by a formal threat model, reproducible experiments and independent review.
+ConfAICloud is presented as a research architecture. The central research question is whether secret weight transformations and proprietary fine-tuning, combined with attested CPU isolation and conventional encryption, can provide useful resistance to reconstruction attacks while retaining the performance benefits of ordinary cloud GPUs. Security claims should be supported by a formal threat model, reproducible experiments and independent review.
 
 ## License & Attribution
 

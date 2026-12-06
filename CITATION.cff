@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software in your research or applications, please cite it using the metadata below."
-title: "CipherWeave: Towards Confidential LLM Inference on Untrusted GPUs via Secret Weight Transformations, Attested Enclaves and Proprietary Fine-Tuning"
+title: "ConfAICloud: Towards Confidential LLM Inference on Untrusted GPUs via Secret Weight Transformations, Attested Enclaves and Proprietary Fine-Tuning"
 authors:
   - family-names: "Perera"
     given-names: "Bodiyabaduge Wimal Sathyajith"
