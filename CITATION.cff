@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software in your research or applications, please cite it using the metadata below."
+title: "CipherWeave: Towards Confidential LLM Inference on Untrusted GPUs via Secret Weight Transformations, Attested Enclaves and Proprietary Fine-Tuning"
+authors:
+  - family-names: "Perera"
+    given-names: "Bodiyabaduge Wimal Sathyajith"
+    alias: "Wimal Perera"
+    email: "wipelk41@gmail.com"
+    affiliation: "Institute for Sustainable Industries and Liveable Cities (ISILC), Victoria University, Melbourne, Australia (wimal.perera@live.vu.edu.au)"
+    website: "https://www.linkedin.com/in/wimalperera/"
+  - family-names: "Ahmed"
+    given-names: "Khandakar"
+    email: "Khandakar.Ahmed@vu.edu.au"
+    affiliation: "Institute for Sustainable Industries and Liveable Cities (ISILC), Victoria University, Melbourne, Australia"
+license: "Apache-2.0"
+version: "1.0.0"
+date-released: "2026-12-06"
+acknowledgments: >-
+  This work was supported by funding from the Institute for Sustainable Industries 
+  and Liveable Cities (ISILC), Victoria University, Melbourne, Australia.
