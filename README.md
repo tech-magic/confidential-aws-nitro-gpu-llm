@@ -1,6 +1,6 @@
 # CipherWeave
 
-**Privacy-preserving LLM hosting through secret weight transformations, attested enclaves and proprietary fine-tuning.**
+## **Privacy-preserving LLM hosting through secret weight transformations, attested enclaves and proprietary fine-tuning.**
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 CipherWeave is a research architecture for running large language models (LLMs) on cloud GPUs while reducing the exposure of private prompts, responses and proprietary model parameters to the cloud host. It combines conventional encryption, hardware-isolated execution and mathematical obfuscation rather than requiring every calculation to run inside an expensive confidential GPU.
