@@ -1,6 +1,9 @@
 # ConfAICloud
 
-## **Privacy-preserving LLM hosting through secret weight transformations, attested enclaves and proprietary fine-tuning.**
+**Privacy-preserving LLM hosting through secret weight transformations, attested enclaves and proprietary fine-tuning.**
+**Your Data. Your Keys. Your Model. Your Trusted Build. Any Cloud.**
+
+![Status](https://img.shields.io/badge/Status-Research_PoC-orange)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ConfAICloud is a research architecture for running large language models (LLMs) on cloud GPUs while reducing the exposure of private prompts, responses and proprietary model parameters to the cloud host. It combines conventional encryption, hardware-isolated execution and mathematical obfuscation rather than requiring every calculation to run inside an expensive confidential GPU.
@@ -12,6 +15,23 @@ ConfAICloud is a research architecture for running large language models (LLMs) 
 ![ConfAICloud concept visualization — private model preparation, attested deployment and split GPU inference](docs/concept_visualization.png)
 
 > **Reading the diagram:** The confidentiality claims in the illustration represent the design objective. The GPU-side transformations are not proven encryption, and resistance to reconstruction of private text remains a research question.
+
+## Architecture at a glance
+
+![ConfAICloud architecture at a glance](docs/architecture.png)
+
+The GPU is outside the hardware-isolated trust boundary. The diagram shows the logical architecture, not a claim that GPU-visible tensors are cryptographically protected.
+
+## Contents
+
+- [Problem and model preparation](#1-the-problem-confaicloud-addresses)
+- [Secret weight transformations](#3-transform-the-model-weights-using-a-secret-matrix)
+- [Encrypted deployment and attestation](#4-encrypt-the-enclave-assets-before-cloud-deployment)
+- [Split inference](#7-split-inference-between-the-enclave-and-gpu)
+- [Threat model and security boundaries](#9-threat-model-and-security-boundaries)
+- [AWS Nitro Enclaves and build strategy](#11-aws-nitro-enclaves-and-build-strategy)
+- [Research and validation roadmap](#12-research-and-validation-roadmap)
+- [License and attribution](#license--attribution)
 
 ## 1. The problem ConfAICloud addresses
 
@@ -39,7 +59,6 @@ ConfAICloud is a research architecture for running large language models (LLMs) 
 - Keep the secret matrices inside the trusted enclave during inference; do not intentionally provision them to the host GPU.
 - Split the model into an enclave asset package and a GPU-side transformed weight package.
 
-**Analogy:** Imagine rotating a map using a secret angle and adjusting a ruler to work in the rotated coordinate system. The calculator can still perform useful measurements without being handed the original map orientation.
 
 ### A small numerical example
 
@@ -66,7 +85,6 @@ The algebra is `(xT)(T⁻¹W) = xW`. The result is preserved in exact arithmetic
 - Upload the encrypted enclave package and separately provision the transformed GPU weights to the cloud instance.
 - Keep decryption authority with an on-premises key broker rather than giving the cloud parent host the decryption key.
 
-**Analogy:** Send a locked suitcase to a warehouse. The warehouse can store and move it, but the owner retains control over when and where it can be opened.
 
 **Why it matters:** Copying the encrypted package from cloud storage should not reveal its contents, assuming sound cryptography and key management. The transformed GPU package is not necessarily encrypted while in use.
 
@@ -80,7 +98,6 @@ AWS Nitro Enclaves provide the reference trusted execution environment (TEE) for
 - Bind key delivery to the verified enclave's public key so the parent host cannot simply intercept the usable secret.
 - Decrypt the protected model assets inside the enclave into its isolated RAM-backed filesystem during bootstrapping. Avoid writing decrypted assets to persistent storage.
 
-**Analogy:** A vault sends a signed identity card and evidence of its approved construction to the owner. Only after checking that evidence does the owner send a key that the vault itself can open.
 
 **Why it matters:** The host should not receive usable decryption keys or directly read the enclave's isolated memory under the TEE's documented threat model. Attestation verifies measured identity and configuration; it does not prove that the software is free from vulnerabilities. A RAM filesystem is not inherently encrypted.
 
@@ -91,7 +108,6 @@ AWS Nitro Enclaves provide the reference trusted execution environment (TEE) for
 - Nitro Enclaves have no direct external network interface; the parent host can relay encrypted traffic between TCP and virtual sockets (`vsock`).
 - Keep prompts and responses encrypted across the untrusted relay.
 
-**Analogy:** A courier carries sealed letters between your office and the vault. The courier can see the envelopes and delivery times, but should not be able to read the letters.
 
 **Why it matters:** Network interception or access to the relay should not expose message contents when the tunnel is correctly authenticated and terminated. Traffic sizes and timing may still be observable.
 
@@ -170,7 +186,82 @@ For each deployment, adapt the attestation verifier, approved measurements, key-
 
 **Why it matters:** The architecture can be adapted without surrendering key ownership to a particular cloud provider. Portability is a design goal, not a claim of tested support across all providers.
 
-## 11. Research and validation roadmap
+## 11. AWS Nitro Enclaves and build strategy
+
+### Why Nitro Enclaves?
+
+AWS Nitro Enclaves are the reference TEE for the implemented PoC. They allow sensitive CPU operations to remain isolated while expensive matrix operations are delegated to a conventional GPU.
+
+- **Hypervisor-enforced isolation:** Dedicated RAM and vCPUs are isolated from the parent EC2 operating system, including its root administrators, under the Nitro security model.
+- **Minimal attack surface:** No direct external networking, persistent block storage, GPU access or conventional external administrative access. Communication with the parent uses `virtio-vsock`.
+- **Volatile secret storage:** The PoC uses `/tmp/enclave_secrets` as a `tmpfs` location for decrypted assets and secret matrices. With swap disabled, these remain in enclave RAM and are lost when the enclave terminates.
+- **Encrypted communication:** Authenticated SSH or TLS terminates inside the enclave; the parent relays ciphertext.
+- **Remote attestation:** A customer-controlled key broker verifies the approved enclave measurements and binds secret delivery to an enclave-generated ephemeral public key.
+- **Customer key ownership:** Long-lived private keys remain on-premises. Model decryption and key release do not depend on AWS KMS.
+
+### Implemented PoC: build on EC2
+
+The `Dockerfile.enclave` and required application build context are uploaded to the EC2 parent. Both the Docker image and Enclave Image File (EIF) are built there.
+
+```text
+On-premises source and Dockerfile.enclave
+    -> Upload build context to EC2
+    -> Build Docker image on EC2
+    -> nitro-cli build-enclave
+    -> nitro-cli run-enclave
+```
+
+This avoids repeatedly uploading large EIFs containing Python, PyTorch and other AI dependencies, reduces bandwidth consumption and allows cached Docker layers to accelerate iterative testing. It is a development optimisation, not the preferred production trust model. Cloud-side source files, intermediate layers and EIFs may be inspected or modified before launch; measurements generated there require independent validation.
+
+### Recommended production: air-gapped on-premises build
+
+The recommended production build and deployment sequence is as follows:
+
+1. Prepare the enclave application and `Dockerfile.enclave` within the customer's trusted on-premises environment.
+2. Import verified and version-pinned software dependencies into the air-gapped build environment through a controlled process.
+3. Build the enclave Docker image locally.
+4. Convert the Docker image into an EIF using the AWS Nitro CLI.
+5. Generate the cryptographic measurements associated with the approved EIF, including PCR0, PCR1 and PCR2.
+6. Optionally sign the EIF using a customer-controlled private signing key and register the corresponding signing certificate measurement, PCR8.
+7. Register the approved cryptographic measurements and key-release policies with the on-premises key broker.
+8. Export the final EIF through a controlled artefact transfer process.
+9. Upload the approved EIF and separately encrypted model assets to the AWS EC2 parent instance.
+10. Launch the Nitro Enclave and perform remote attestation before releasing any sensitive decryption material.
+
+```text
+Trusted on-premises build environment
+    Dockerfile + verified dependencies
+        -> Docker image -> EIF -> approved PCR measurements
+        -> Optional customer-controlled signing
+        -> Register measurements with on-premises key broker
+                         |
+                 Controlled artefact export
+                         v
+Untrusted cloud: upload approved EIF and encrypted assets
+        -> Launch enclave -> Remote attestation
+        -> Broker verifies identity and freshness
+        -> Protected key release -> Decrypt assets in enclave RAM
+```
+
+| Aspect | Implemented PoC | Recommended production |
+| --- | --- | --- |
+| Dockerfile and build context | Uploaded to EC2 | Retained on-premises |
+| Docker image and EIF construction | EC2 | Air-gapped Linux environment |
+| Dependencies | Resolved in AWS | Verified, pinned and imported on-premises |
+| Intermediate build artefacts | Present in AWS | Retained on-premises |
+| Reference PCR measurements | Cloud-generated; require independent validation | Independently generated on-premises |
+| EIF signing | Optional development configuration | Customer-controlled signing recommended |
+| Deployment | Rebuild locally on EC2 | Upload each approved EIF release |
+| Key custody and release | On-premises broker | On-premises broker |
+| Primary objective | Rapid functional validation | Independent software integrity and controlled releases |
+
+**Important:** An EIF is not inherently encrypted. Its unencrypted contents may be inspected after upload. Do not embed plaintext proprietary model assets, secret matrices or long-lived private keys in it. On-premises construction strengthens software integrity and protects build-time secrets; encryption and attestation-gated key release protect sensitive runtime assets.
+
+### Attestation and key-release policy
+
+Before releasing decryption material, the on-premises broker verifies the AWS Nitro attestation certificate chain and signature, approved PCR measurements (PCR0, PCR1 and PCR2), challenge nonce freshness, the enclave-generated public key, and PCR8 where signing is used. The broker must reject unauthorised measurements and bind key delivery to the attested public key. Attestation does not prevent image modification; it enables the broker to withhold secrets from unauthorised images.
+
+## 12. Research and validation roadmap
 
 - [ ] Validate transformed model mathematics, including nonlinear layers, normalization, residuals and final logits.
 - [ ] Compare token predictions and numerical accuracy with the original fine-tuned model.
@@ -181,7 +272,7 @@ For each deployment, adapt the attestation verifier, approved measurements, key-
 - [ ] Benchmark time to first token, tokens per second, CPU/GPU memory and enclave–GPU communication overhead.
 - [ ] Document provider-specific trust assumptions and validate portability on additional platforms.
 
-## 12. Intended use cases
+## 13. Intended use cases
 
 - Healthcare assistants processing sensitive clinical information.
 - Financial services assistants handling proprietary research or customer information.
@@ -190,7 +281,7 @@ For each deployment, adapt the attestation verifier, approved measurements, key-
 
 These are prospective applications, not claims of regulatory compliance or production readiness.
 
-## Research status
+## 14. Research status
 
 ConfAICloud is presented as a research architecture. The central research question is whether secret weight transformations and proprietary fine-tuning, combined with attested CPU isolation and conventional encryption, can provide useful resistance to reconstruction attacks while retaining the performance benefits of ordinary cloud GPUs. Security claims should be supported by a formal threat model, reproducible experiments and independent review.
 
